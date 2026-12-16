@@ -38,6 +38,64 @@ class User(Base):
     workouts: Mapped[list[Workout]] = relationship(
         back_populates="user", cascade="all, delete-orphan", passive_deletes=True
     )
+    canonical_exercises: Mapped[list[CanonicalExercise]] = relationship(
+        back_populates="user", cascade="all, delete-orphan", passive_deletes=True
+    )
+
+
+class CanonicalExercise(Base):
+    """Каноническое упражнение пользователя (одна строка в динамике)."""
+
+    __tablename__ = "canonical_exercises"
+    __table_args__ = (
+        UniqueConstraint("user_id", "name_key", name="uq_canonical_exercises_user_name_key"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    name_key: Mapped[str] = mapped_column(String(200), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    user: Mapped[User] = relationship(back_populates="canonical_exercises")
+    aliases: Mapped[list[ExerciseAlias]] = relationship(
+        back_populates="canonical_exercise",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="ExerciseAlias.id",
+    )
+    exercises: Mapped[list[Exercise]] = relationship(back_populates="canonical_exercise")
+
+
+class ExerciseAlias(Base):
+    """Вариант названия упражнения, который пользователь уже использовал."""
+
+    __tablename__ = "exercise_aliases"
+    __table_args__ = (
+        UniqueConstraint("user_id", "alias_key", name="uq_exercise_aliases_user_alias_key"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    canonical_exercise_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("canonical_exercises.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    alias: Mapped[str] = mapped_column(String(255), nullable=False)
+    alias_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    canonical_exercise: Mapped[CanonicalExercise] = relationship(back_populates="aliases")
 
 
 class Workout(Base):
@@ -75,9 +133,22 @@ class Exercise(Base):
     )
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     name_key: Mapped[str] = mapped_column(String(200), nullable=False)
+    # Исходное название, как его распознал парсер (до канонизации).
+    original_name: Mapped[str | None] = mapped_column(String(200))
+    canonical_exercise_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "canonical_exercises.id",
+            ondelete="SET NULL",
+            name="fk_exercises_canonical_exercise",
+        ),
+        nullable=True,
+        index=True,
+    )
     position: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
 
     workout: Mapped[Workout] = relationship(back_populates="exercises")
+    canonical_exercise: Mapped[CanonicalExercise | None] = relationship(back_populates="exercises")
     set_groups: Mapped[list[SetGroup]] = relationship(
         back_populates="exercise",
         cascade="all, delete-orphan",

@@ -60,4 +60,40 @@ def test_help_text_contains_examples_and_web_link() -> None:
     assert "90 на 2 по 3" in text
     assert "80x6x3" in text
     assert "https://example.test" in text
-    assert "/start" in build_help_text() or "Подход" in build_help_text()
+    assert "жым лежа" in text
+    assert "Подход" in build_help_text()
+
+
+def test_format_saved_workout_accepts_canonicalized_workout_out() -> None:
+    from datetime import datetime, timezone
+
+    from app.schemas import ExerciseOut, SetGroupOut, WorkoutOut
+
+    workout = WorkoutOut(
+        id=1,
+        performed_on=date(2026, 12, 16),
+        source="text",
+        raw_text="Жым лежа 80x6x2 / Жим штанги лёжа 85,5 на 2 по 5",
+        created_at=datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc),
+        exercises=[
+            ExerciseOut(
+                id=10,
+                name="Жим лёжа",
+                original_name="Жым лежа",
+                canonical_exercise_id=7,
+                groups=[
+                    SetGroupOut(weight_kg=80.0, sets=2, reps=6, volume_kg=960.0),
+                    SetGroupOut(weight_kg=85.5, sets=2, reps=5, volume_kg=855.0),
+                ],
+                total_sets=4,
+                total_reps=22,
+                total_volume_kg=1815.0,
+                max_weight_kg=85.5,
+            )
+        ],
+        total_sets=4,
+        total_volume_kg=1815.0,
+    )
+    text = format_saved_workout(workout, date(2026, 12, 16))
+    assert "Жим лёжа\n  • 80 кг × 2 подх. × 6 повт.\n  • 85,5 кг × 2 подх. × 5 повт." in text
+    assert "Итого: 1 упражнение · 4 подхода · 1 815 кг" in text

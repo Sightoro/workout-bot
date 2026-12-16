@@ -21,6 +21,8 @@ class SetGroupOut(BaseModel):
 class ExerciseOut(BaseModel):
     id: int
     name: str
+    original_name: str | None = None
+    canonical_exercise_id: int | None = None
     groups: list[SetGroupOut]
     total_sets: int
     total_reps: int

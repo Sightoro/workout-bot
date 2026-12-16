@@ -4,6 +4,7 @@ from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 
 from app.parser import ParsedWorkout, WorkoutParseError
+from app.schemas import WorkoutOut
 
 __all__ = [
     "build_help_text",
@@ -41,11 +42,17 @@ def format_group_brief(weight_kg: Decimal | float, sets: int, reps: int) -> str:
 
 
 def format_saved_workout(
-    parsed: ParsedWorkout,
+    parsed: ParsedWorkout | WorkoutOut,
     performed_on: date,
     *,
     web_url: str = "",
 ) -> str:
+    """Ответ бота после сохранения.
+
+    Принимает и результат парсера (`ParsedWorkout`), и сохранённую тренировку
+    из API (`WorkoutOut`) — во втором случае названия уже канонизированы.
+    """
+
     lines: list[str] = [f"✅ Тренировка сохранена на {performed_on.strftime('%d.%m.%Y')}", ""]
 
     for exercise in parsed.exercises:
@@ -58,7 +65,8 @@ def format_saved_workout(
 
     exercises_count = len(parsed.exercises)
     total_sets = parsed.total_sets
-    total_volume = int(parsed.total_volume_kg.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    total_volume_decimal = Decimal(str(parsed.total_volume_kg))
+    total_volume = int(total_volume_decimal.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
     lines.append(
         "Итого: "
         f"{exercises_count} {_plural_ru(exercises_count, 'упражнение', 'упражнения', 'упражнений')} · "
@@ -101,6 +109,8 @@ def build_help_text(*, web_url: str = "") -> str:
 Один и тот же вес необязательно повторять ровно: пишите все блоки подряд, и они попадут в одну запись упражнения. Например: <code>Жим лёжа 80 на 1 на 6, затем 90 на 2 по 3</code>.
 
 Несколько упражнений можно разделять переносом строки, запятой, точкой с запятой или просто писать название следующего упражнения.
+
+🧠 Названия упражнений распознаются с учётом опечаток и синонимов: «жым лежа», «жим штанги лёжа» и «жим лёжа» попадут в одно упражнение «Жим лёжа», а «румынская» и «становая» останутся разными.
 
 🎙 Голосовые сообщения: если Telegram передал расшифровку голосового текстом, просто отправьте голосовое. Если расшифровки нет — пришлите текст."""
     if web_url:

@@ -4,5 +4,6 @@ fastapi==0.168.1
 greenlet==3.5.6
 pydantic==2.14.4
 pydantic-settings==2.16.4
+rapidfuzz==3.14.7
 SQLAlchemy==2.1.10
 uvicorn==0.58.0

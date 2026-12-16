@@ -10,7 +10,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.config import get_settings
-from app.models import Exercise, SetGroup, User, Workout
+from app.exercise_resolver import (
+    ExerciseNameResolver,
+    ExistingExercise,
+    clean_display_name,
+    normalize_exercise_key,
+)
+from app.models import CanonicalExercise, Exercise, ExerciseAlias, SetGroup, User, Workout
 from app.parser import ParsedWorkout
 from app.schemas import (
     CalendarDayOut,
@@ -55,6 +61,8 @@ def serialize_exercise(exercise: Exercise) -> ExerciseOut:
     return ExerciseOut(
         id=exercise.id,
         name=exercise.name,
+        original_name=exercise.original_name,
+        canonical_exercise_id=exercise.canonical_exercise_id,
         groups=groups,
         total_sets=sum(group.sets for group in exercise.set_groups),
         total_reps=sum(group.sets * group.reps for group in exercise.set_groups),
@@ -112,6 +120,86 @@ async def upsert_telegram_user(
     return user
 
 
+async def load_exercise_library(
+    session: AsyncSession,
+    user_id: int,
+) -> tuple[list[ExistingExercise], dict[str, CanonicalExercise]]:
+    """Загружает канонические упражнения и алиасы пользователя для резолвера."""
+
+    statement = (
+        select(CanonicalExercise)
+        .where(CanonicalExercise.user_id == user_id)
+        .options(selectinload(CanonicalExercise.aliases))
+        .order_by(CanonicalExercise.id)
+    )
+    canonicals = list((await session.execute(statement)).scalars().unique())
+    by_key = {canonical.name_key: canonical for canonical in canonicals}
+    library = [
+        ExistingExercise(
+            id=canonical.id,
+            name=canonical.name,
+            aliases=tuple(alias.alias for alias in canonical.aliases),
+        )
+        for canonical in canonicals
+    ]
+    return library, by_key
+
+
+async def _get_or_create_canonical(
+    session: AsyncSession,
+    *,
+    user_id: int,
+    name: str,
+    name_key: str,
+) -> CanonicalExercise:
+    display_name = (clean_display_name(name) or "Упражнение")[:200]
+    key = (name_key or normalize_exercise_key(display_name))[:200]
+    statement = (
+        pg_insert(CanonicalExercise)
+        .values(user_id=user_id, name=display_name, name_key=key)
+        .on_conflict_do_nothing(index_elements=[CanonicalExercise.user_id, CanonicalExercise.name_key])
+        .returning(CanonicalExercise.id)
+    )
+    canonical_id = (await session.execute(statement)).scalar_one_or_none()
+    if canonical_id is None:
+        canonical_id = (
+            await session.execute(
+                select(CanonicalExercise.id).where(
+                    CanonicalExercise.user_id == user_id,
+                    CanonicalExercise.name_key == key,
+                )
+            )
+        ).scalar_one()
+    canonical = await session.get(CanonicalExercise, canonical_id)
+    if canonical is None:  # pragma: no cover - защита от неожиданного состояния
+        raise RuntimeError("Не удалось получить каноническое упражнение")
+    return canonical
+
+
+async def _ensure_exercise_alias(
+    session: AsyncSession,
+    *,
+    user_id: int,
+    canonical: CanonicalExercise,
+    raw_name: str,
+) -> None:
+    alias_display = (clean_display_name(raw_name) or canonical.name)[:255]
+    alias_key = normalize_exercise_key(raw_name)[:255]
+    if not alias_key or alias_key == canonical.name_key:
+        return
+    statement = (
+        pg_insert(ExerciseAlias)
+        .values(
+            user_id=user_id,
+            canonical_exercise_id=canonical.id,
+            alias=alias_display,
+            alias_key=alias_key,
+        )
+        .on_conflict_do_nothing(index_elements=[ExerciseAlias.user_id, ExerciseAlias.alias_key])
+    )
+    await session.execute(statement)
+
+
 async def save_workout(
     session: AsyncSession,
     *,
@@ -121,7 +209,60 @@ async def save_workout(
     performed_on: date,
     source: str = "text",
 ) -> Workout:
-    """Сохраняет разобранную тренировку одним сообщением."""
+    """Сохраняет разобранную тренировку, канонизируя названия упражнений.
+
+    «Жым лежа», «жим штанги лёжа» и «Жим лёжа» попадут в одно каноническое
+    упражнение пользователя и в одну строку упражнения внутри тренировки;
+    незнакомое название создаст новое каноническое упражнение. Подробности
+    алгоритма — в `app/exercise_resolver.py`.
+    """
+
+    library, canonical_by_key = await load_exercise_library(session, user.id)
+    resolver = ExerciseNameResolver(library)
+
+    # Сначала резолвим все упражнения и склеиваем те, что указывают на одно
+    # каноническое упражнение (например, «жим» и «жим штанги лёжа» в одном
+    # сообщении).
+    resolved: list[dict] = []
+    resolved_position: dict[int, int] = {}
+
+    for parsed_exercise in parsed.exercises:
+        raw_name = parsed_exercise.name
+        resolution = resolver.resolve(raw_name)
+        canonical_key = normalize_exercise_key(resolution.canonical_name)
+        canonical = canonical_by_key.get(canonical_key)
+        if canonical is None and resolution.matched_existing_id is not None:
+            canonical = await session.get(CanonicalExercise, resolution.matched_existing_id)
+        if canonical is None:
+            canonical = await _get_or_create_canonical(
+                session,
+                user_id=user.id,
+                name=resolution.canonical_name,
+                name_key=canonical_key,
+            )
+            canonical_by_key[canonical.name_key] = canonical
+
+        await _ensure_exercise_alias(
+            session,
+            user_id=user.id,
+            canonical=canonical,
+            raw_name=raw_name,
+        )
+        # Добавляем алиас в память резолвера, чтобы следующие упражнения
+        # из этого же сообщения уже учитывали новую связь.
+        resolver.register_alias(canonical.id, canonical.name, raw_name)
+
+        if canonical.id in resolved_position:
+            resolved[resolved_position[canonical.id]]["groups"].extend(parsed_exercise.groups)
+        else:
+            resolved_position[canonical.id] = len(resolved)
+            resolved.append(
+                {
+                    "canonical": canonical,
+                    "original_name": (clean_display_name(raw_name) or canonical.name)[:200],
+                    "groups": list(parsed_exercise.groups),
+                }
+            )
 
     workout = Workout(
         user_id=user.id,
@@ -129,13 +270,16 @@ async def save_workout(
         raw_text=raw_text.strip(),
         source=source,
     )
-    for exercise_position, parsed_exercise in enumerate(parsed.exercises, start=1):
+    for exercise_position, item in enumerate(resolved, start=1):
+        canonical = item["canonical"]
         exercise = Exercise(
-            name=parsed_exercise.name,
-            name_key=parsed_exercise.name.lower().replace("ё", "е").strip(),
+            name=canonical.name,
+            name_key=canonical.name_key,
+            original_name=item["original_name"],
+            canonical_exercise_id=canonical.id,
             position=exercise_position,
         )
-        for group_position, parsed_group in enumerate(parsed_exercise.groups, start=1):
+        for group_position, parsed_group in enumerate(item["groups"], start=1):
             exercise.set_groups.append(
                 SetGroup(
                     position=group_position,

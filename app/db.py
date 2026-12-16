@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 
 from sqlalchemy import text
@@ -21,9 +22,35 @@ engine = create_async_engine(
 
 SessionFactory = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
 
+logger = logging.getLogger(__name__)
+
 # Константа для pg_advisory_xact_lock: чтобы web и bot не создавали таблицы
 # одновременно при первом старте.
 _SCHEMA_LOCK_ID = 6102026
+
+# Идемпотентные доработки схемы для баз, созданных до появления канонизации
+# упражнений. На свежей базе колонки уже созданы через create_all.
+_INCREMENTAL_DDL = (
+    "ALTER TABLE exercises ADD COLUMN IF NOT EXISTS original_name VARCHAR(200)",
+    "ALTER TABLE exercises ADD COLUMN IF NOT EXISTS canonical_exercise_id BIGINT",
+    """
+    DO $$
+    BEGIN
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint WHERE conname = 'fk_exercises_canonical_exercise'
+        ) THEN
+            ALTER TABLE exercises
+                ADD CONSTRAINT fk_exercises_canonical_exercise
+                FOREIGN KEY (canonical_exercise_id)
+                REFERENCES canonical_exercises (id)
+                ON DELETE SET NULL;
+        END IF;
+    END
+    $$;
+    """,
+    "CREATE INDEX IF NOT EXISTS ix_exercises_canonical_exercise_id "
+    "ON exercises (canonical_exercise_id)",
+)
 
 
 async def get_session() -> AsyncIterator[AsyncSession]:
@@ -40,6 +67,16 @@ async def init_db() -> None:
             {"lock_id": _SCHEMA_LOCK_ID},
         )
         await connection.run_sync(Base.metadata.create_all)
+        for statement in _INCREMENTAL_DDL:
+            await connection.execute(text(statement))
+
+    # Канонизация старых упражнений (если база существовала до обновления).
+    # Локальный импорт, чтобы избежать циклической зависимости db ↔ backfill.
+    from app.exercise_backfill import backfill_exercise_canonicalization
+
+    processed = await backfill_exercise_canonicalization()
+    if processed:
+        logger.info("Канонизировано старых упражнений: %s", processed)
 
 
 async def close_db() -> None:

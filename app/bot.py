@@ -17,9 +17,10 @@ from aiogram.types import BotCommand, Message, TelegramObject
 
 from app.config import get_settings
 from app.db import SessionFactory, close_db, init_db
+from app.exercise_resolver import normalize_exercise_key
 from app.formatting import build_help_text, format_parse_error, format_saved_workout
 from app.parser import WorkoutParseError, parse_workout
-from app.services import save_workout, upsert_telegram_user
+from app.services import save_workout, serialize_workout, upsert_telegram_user
 
 logger = logging.getLogger(__name__)
 router = Router(name="workout-bot")
@@ -169,7 +170,7 @@ async def _save_and_reply(
                 username=user.username,
                 first_name=user.first_name,
             )
-            await save_workout(
+            saved_workout = await save_workout(
                 session,
                 user=db_user,
                 parsed=parsed,
@@ -177,6 +178,7 @@ async def _save_and_reply(
                 performed_on=performed_on,
                 source=source,
             )
+            workout_view = serialize_workout(saved_workout)
     except Exception:
         logger.exception("Не удалось сохранить тренировку пользователя %s", user.id)
         await message.answer(
@@ -186,11 +188,20 @@ async def _save_and_reply(
         return
 
     settings = get_settings()
+    # В ответе показываем уже канонизированные названия упражнений.
     reply = format_saved_workout(
-        parsed,
+        workout_view,
         performed_on,
         web_url=settings.web_public_url.strip(),
     )
+    mappings = [
+        f"«{exercise.original_name}» → «{exercise.name}»"
+        for exercise in workout_view.exercises
+        if exercise.original_name
+        and normalize_exercise_key(exercise.original_name) != normalize_exercise_key(exercise.name)
+    ]
+    if mappings:
+        reply += "\n\n🔎 " + "; ".join(mappings)
     if parsed.warnings:
         reply += "\n\n⚠️ " + "\n⚠️ ".join(parsed.warnings)
 
