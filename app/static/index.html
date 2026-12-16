@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#151713">
+  <meta name="description" content="Подход — дневник тренировок из Telegram: календарь, упражнения, вес, подходы и повторения.">
+  <title>Подход — дневник тренировок</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <div class="page">
+    <header class="hero">
+      <div class="hero-orbit hero-orbit--one" aria-hidden="true"></div>
+      <div class="hero-orbit hero-orbit--two" aria-hidden="true"></div>
+
+      <div class="hero-top">
+        <a class="brand" href="/" aria-label="Подход — дневник тренировок">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+              <path d="M4 9.5v5M7.2 7.2v9.6M16.8 7.2v9.6M20 9.5v5M7.2 12h9.6"/>
+            </svg>
+          </span>
+          <span class="brand-name">подход</span>
+        </a>
+        <span class="hero-badge">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          дневник тренировок
+        </span>
+      </div>
+
+      <div class="hero-body">
+        <div class="hero-copy">
+          <p class="hero-kicker">Telegram <span aria-hidden="true">→</span> PostgreSQL <span aria-hidden="true">→</span> Web</p>
+          <h1>Каждый подход —<br><span class="accent">на своём месте.</span></h1>
+          <p class="hero-desc">
+            Пришлите тренировку боту текстом или голосовым — она разложится по упражнениям,
+            весу и повторам и сразу появится в календаре и таблице.
+          </p>
+        </div>
+
+        <dl class="hero-stats" aria-live="polite" aria-label="Статистика за выбранный месяц">
+          <div class="stat">
+            <dt>Тренировок <span class="stat-period" id="statsPeriod"></span></dt>
+            <dd id="statWorkouts">—</dd>
+          </div>
+          <div class="stat">
+            <dt>Тоннаж <span class="stat-period">за месяц</span></dt>
+            <dd id="statVolume">—</dd>
+          </div>
+          <div class="stat">
+            <dt>Активных дней <span class="stat-period">за месяц</span></dt>
+            <dd id="statDays">—</dd>
+          </div>
+        </dl>
+      </div>
+    </header>
+
+    <section class="global-error" id="globalError" hidden aria-live="assertive">
+      <div class="global-error-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 8v5M12 16.5v.2"/><circle cx="12" cy="12" r="9"/>
+        </svg>
+      </div>
+      <div>
+        <h2 id="globalErrorTitle">Не удалось загрузить данные</h2>
+        <p id="globalErrorText">Проверьте подключение и попробуйте ещё раз.</p>
+      </div>
+      <button class="btn-dark" id="globalRetryBtn" type="button">Повторить</button>
+    </section>
+
+    <main class="layout" id="layout" hidden>
+      <section class="card calendar-card" aria-labelledby="calendarTitle">
+        <div class="calendar-topline">
+          <p class="card-kicker">Календарь</p>
+          <div class="calendar-nav">
+            <button class="btn-today" id="calendarTodayBtn" type="button">Сегодня</button>
+            <button class="icon-btn" id="calendarPrevBtn" type="button" aria-label="Предыдущий месяц" title="Предыдущий месяц">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14.5 6 8.5 12l6 6"/>
+              </svg>
+            </button>
+            <button class="icon-btn" id="calendarNextBtn" type="button" aria-label="Следующий месяц" title="Следующий месяц">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m9.5 6 6 6-6 6"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <h2 class="calendar-title" id="calendarTitle">—</h2>
+        <p class="calendar-summary" id="calendarSummary">Загружаем…</p>
+
+        <div class="calendar-weekdays" aria-hidden="true">
+          <span>Пн</span><span>Вт</span><span>Ср</span><span>Чт</span><span>Пт</span><span class="is-weekend">Сб</span><span class="is-weekend">Вс</span>
+        </div>
+        <div class="calendar-grid" id="calendarGrid" role="group" aria-label="Календарь тренировок"></div>
+
+        <div class="calendar-legend" aria-hidden="true">
+          <span class="legend-item"><span class="legend-swatch legend-swatch--training"></span>тренировка</span>
+          <span class="legend-item"><span class="legend-swatch legend-swatch--today"></span>сегодня</span>
+          <span class="legend-item"><span class="legend-swatch legend-swatch--selected"></span>выбранный день</span>
+        </div>
+        <p class="calendar-hint">Нажмите на отмеченный день, чтобы отфильтровать журнал.</p>
+      </section>
+
+      <section class="card workouts-card" aria-labelledby="workoutsTitle">
+        <div class="card-head workouts-head">
+          <div>
+            <p class="card-kicker">Журнал</p>
+            <h2 class="workouts-title" id="workoutsTitle">Тренировки</h2>
+          </div>
+          <div class="table-tools">
+            <button class="filter-chip" id="clearFilterBtn" type="button" hidden title="Сбросить фильтр по дате">
+              <span id="filterChipLabel"></span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
+                <path d="m7 7 10 10M17 7 7 17"/>
+              </svg>
+            </button>
+            <button class="icon-btn" id="refreshBtn" type="button" aria-label="Обновить данные" title="Обновить">
+              <svg class="refresh-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20 11a8 8 0 0 0-14.9-3.9L4 9M4 5v4h4M4 13a8 8 0 0 0 14.9 3.9L20 15M20 19v-4h-4"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <p class="table-meta" id="tableMeta"></p>
+
+        <div class="inline-error" id="tableError" hidden role="alert">
+          <span id="tableErrorText">Не удалось загрузить тренировки.</span>
+          <button class="btn-link" id="tableRetryBtn" type="button">Повторить</button>
+        </div>
+
+        <div class="table-wrap" id="tableWrap" hidden>
+          <table class="workouts-table" id="workoutsTable">
+            <thead>
+              <tr>
+                <th class="col-date" scope="col">Дата</th>
+                <th class="col-exercise" scope="col">Упражнение</th>
+                <th class="col-sets" scope="col">Подходы <span class="th-hint">вес × подходы × повторы</span></th>
+                <th class="col-volume" scope="col">Объём</th>
+              </tr>
+            </thead>
+            <tbody id="workoutsBody"></tbody>
+          </table>
+        </div>
+
+        <div class="empty-state" id="emptyState" hidden>
+          <div class="empty-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+              <path d="M4 9.5v5M7.2 7.2v9.6M16.8 7.2v9.6M20 9.5v5M7.2 12h9.6"/>
+            </svg>
+          </div>
+          <h3 id="emptyTitle">Пока ни одной тренировки</h3>
+          <p id="emptyText">
+            Отправьте боту сообщение с тренировкой — она появится здесь, а день отметится в календаре.
+          </p>
+          <code class="empty-example" id="emptyExample">Жим лёжа 80 на 1 на 6, затем 90 на 2 по 3</code>
+          <button class="btn-dark" id="emptyActionBtn" type="button" hidden>Показать все тренировки</button>
+        </div>
+
+        <div class="table-footer" id="tableFooter" hidden>
+          <button class="btn-more" id="loadMoreBtn" type="button">Показать ещё</button>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>Подход — дневник тренировок</span>
+      <span>Telegram-бот · PostgreSQL · FastAPI</span>
+    </footer>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
