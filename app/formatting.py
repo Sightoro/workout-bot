@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 
+from app.kinds import BODYWEIGHT, GYM, VOLLEYBALL, get_kind_info
 from app.parser import ParsedWorkout, WorkoutParseError
 from app.schemas import WorkoutOut
 
@@ -10,6 +11,7 @@ __all__ = [
     "build_help_text",
     "format_group_brief",
     "format_saved_workout",
+    "format_unknown_message",
     "format_weight_ru",
 ]
 
@@ -37,8 +39,24 @@ def format_weight_ru(value: Decimal | float | int) -> str:
     return text.replace(".", ",")
 
 
-def format_group_brief(weight_kg: Decimal | float, sets: int, reps: int) -> str:
-    return f"{format_weight_ru(weight_kg)} кг × {sets} подх. × {reps} повт."
+def format_group_brief(weight_kg: Decimal | float | int, sets: int, reps: int) -> str:
+    weight = Decimal(str(weight_kg)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if weight <= 0:
+        return f"{sets} подх. × {reps} повт. (свой вес)"
+    return f"{format_weight_ru(weight)} кг × {sets} подх. × {reps} повт."
+
+
+def _format_header(kind: str, performed_on: date, *, has_exercises: bool, header: str | None) -> str:
+    if header is not None:
+        return header
+    day = performed_on.strftime("%d.%m.%Y")
+    if has_exercises:
+        return f"✅ Тренировка сохранена на {day}"
+    if kind == VOLLEYBALL:
+        return f"✅ Волейбол отмечен на {day}"
+    if kind == BODYWEIGHT:
+        return f"✅ Тренировка с собственным весом отмечена на {day}"
+    return f"✅ Тренировка в зале отмечена на {day}"
 
 
 def format_saved_workout(
@@ -46,14 +64,37 @@ def format_saved_workout(
     performed_on: date,
     *,
     web_url: str = "",
+    header: str | None = None,
 ) -> str:
-    """Ответ бота после сохранения.
+    """Ответ бота после сохранения одной тренировки.
 
     Принимает и результат парсера (`ParsedWorkout`), и сохранённую тренировку
     из API (`WorkoutOut`) — во втором случае названия уже канонизированы.
     """
 
-    lines: list[str] = [f"✅ Тренировка сохранена на {performed_on.strftime('%d.%m.%Y')}", ""]
+    info = get_kind_info(getattr(parsed, "kind", GYM))
+    note = getattr(parsed, "note", None)
+    has_exercises = bool(parsed.exercises)
+
+    lines: list[str] = [
+        _format_header(info.code, performed_on, has_exercises=has_exercises, header=header),
+        "",
+    ]
+
+    if not has_exercises:
+        # Тренировка-отметка: «Волейбол», «Зал», «С собственным весом».
+        lines.append(f"{info.symbol} {info.label}")
+        if note:
+            lines.append(f"💬 {note}")
+        if web_url:
+            lines.append("")
+            lines.append(f"🌐 Дневник: {web_url}")
+        return "\n".join(lines).strip()
+
+    kind_line = f"{info.symbol} {info.title}"
+    if note:
+        kind_line += f" · {note}"
+    lines.append(kind_line)
 
     for exercise in parsed.exercises:
         lines.append(exercise.name)
@@ -67,12 +108,16 @@ def format_saved_workout(
     total_sets = parsed.total_sets
     total_volume_decimal = Decimal(str(parsed.total_volume_kg))
     total_volume = int(total_volume_decimal.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-    lines.append(
+    summary = (
         "Итого: "
         f"{exercises_count} {_plural_ru(exercises_count, 'упражнение', 'упражнения', 'упражнений')} · "
         f"{total_sets} {_plural_ru(total_sets, 'подход', 'подхода', 'подходов')} · "
-        f"{_group_digits(total_volume)} кг"
     )
+    if total_volume_decimal <= 0:
+        summary += "свой вес"
+    else:
+        summary += f"{_group_digits(total_volume)} кг"
+    lines.append(summary)
 
     if web_url:
         lines.append(f"🌐 Дневник: {web_url}")
@@ -87,18 +132,67 @@ def format_parse_error(exc: WorkoutParseError) -> str:
     )
 
 
+def format_unknown_message(errors: list[str] | None = None) -> str:
+    """Подсказка, если сообщение не распознано как тренировка."""
+
+    lines: list[str] = ["🤔 Не получилось понять сообщение как тренировку."]
+    if errors:
+        lines.append("")
+        for error in errors:
+            lines.append(f"• {error}")
+    lines.extend(
+        [
+            "",
+            "Что можно прислать:",
+            "• «Волейбол» или «Волейбол 2 часа» — просто отметить игру",
+            "• «Зал: жим лёжа 80x6x3, приседания 100x5x5»",
+            "• «С собственным весом: подтягивания 3x10, отжимания 3x15»",
+            "• «Вчера волейбол, сегодня зал» — с датой",
+            "",
+            "Подсказка по всем форматам — /help",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def format_undo_result(kind: str, performed_on: date, *, has_exercises: bool, note: str | None) -> str:
+    """Короткое описание удалённой тренировки для ответа на /undo."""
+
+    info = get_kind_info(kind)
+    day = performed_on.strftime("%d.%m.%Y")
+    if has_exercises:
+        description = f"{info.symbol} {info.title}"
+    else:
+        description = f"{info.symbol} {info.label}"
+    if note:
+        description += f" · {note}"
+    return f"↩️ Удалил последнюю тренировку: {description} ({day})"
+
+
 def build_help_text(*, web_url: str = "") -> str:
     text = """🏋️ <b>Подход</b> — дневник тренировок
 
-Пришлите текст тренировки — я найду упражнения, вес, подходы и повторения и сохраню их в дневник.
+Пришлите тренировку текстом — я найду упражнения, вес, подходы и повторения и сохраню всё в дневник. А волейбол, зал или тренировку с собственным весом можно просто отметить одним словом.
 
-<b>Примеры:</b>
+<b>Просто отметить:</b>
+• <code>Волейбол</code> · <code>Волейбол 2 часа</code>
+• <code>Зал</code> · <code>Зал, спина</code>
+• <code>С собственным весом</code> · <code>Вчера воркаут</code>
+• <code>Вчера волейбол, сегодня зал</code> — несколько тренировок и даты
+
+<b>Зал и упражнения с весом:</b>
 • Жим лёжа 80x6
 • Жим лёжа 80 на 1 на 6, затем 90 на 2 по 3
 • Приседания 100x5x5
 • Тяга 120 кг 3 подхода по 5 повторений
+• Зал: жим лёжа 80x6x3, подтягивания 3x10, планка 3x60
 
-<b>Как понимаются записи:</b>
+<b>С собственным весом</b> (вес не нужен, пишите подходы × повторы):
+• С собственным весом: подтягивания 3x10, отжимания 3x15
+• Отжимания 3 подхода по 15, планка 3x60
+• В зале можно смешивать: <code>Зал: жим 80x6x3, подтягивания 3x10</code>
+
+<b>Как понимаются записи с весом:</b>
 • <code>80x6x3</code> — 80 кг × 6 повторений × 3 подхода
 • <code>80x6 по 3</code> — 80 кг, 3 подхода по 6 повторений
 • <code>80 3x6</code> — 80 кг, 3 подхода по 6 повторений
@@ -111,6 +205,12 @@ def build_help_text(*, web_url: str = "") -> str:
 Несколько упражнений можно разделять переносом строки, запятой, точкой с запятой или просто писать название следующего упражнения.
 
 🧠 Названия упражнений распознаются с учётом опечаток и синонимов: «жым лежа», «жим штанги лёжа» и «жим лёжа» попадут в одно упражнение «Жим лёжа», а «румынская» и «становая» останутся разными.
+
+📅 Даты: <code>сегодня</code>, <code>вчера</code>, <code>позавчера</code>, <code>15.12</code>, <code>15 декабря</code>. Без даты тренировка записывается на день отправки сообщения.
+
+✏️ Ошиблись в сообщении? Просто исправьте его в Telegram — тренировка обновится. Или удалите последнюю командой /undo.
+
+<b>Команды:</b> /start · /help · /volleyball · /gym · /bodyweight · /undo
 
 🎙 Голосовые сообщения: если Telegram передал расшифровку голосового текстом, просто отправьте голосовое. Если расшифровки нет — пришлите текст."""
     if web_url:

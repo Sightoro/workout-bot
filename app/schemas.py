@@ -36,6 +36,10 @@ class WorkoutOut(BaseModel):
     source: str
     raw_text: str
     created_at: datetime
+    # Вид тренировки: gym / volleyball / bodyweight.
+    kind: str = "gym"
+    kind_label: str = "Зал"
+    note: str | None = None
     exercises: list[ExerciseOut]
     total_sets: int
     total_volume_kg: float
@@ -53,6 +57,8 @@ class CalendarDayOut(BaseModel):
     date: date
     workouts: int
     volume_kg: float
+    # Сколько тренировок каждого вида в этот день: {"gym": 1, "volleyball": 1}.
+    kinds: dict[str, int] = Field(default_factory=dict)
 
 
 class CalendarOut(BaseModel):
@@ -61,6 +67,8 @@ class CalendarOut(BaseModel):
     days: list[CalendarDayOut]
     total_workouts: int
     total_volume_kg: float
+    # Количество тренировок по видам за месяц: {"gym": 3, "volleyball": 1}.
+    kind_totals: dict[str, int] = Field(default_factory=dict)
     user: UserOut | None = None
 
 

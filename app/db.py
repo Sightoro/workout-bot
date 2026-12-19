@@ -50,6 +50,28 @@ _INCREMENTAL_DDL = (
     """,
     "CREATE INDEX IF NOT EXISTS ix_exercises_canonical_exercise_id "
     "ON exercises (canonical_exercise_id)",
+    # Виды тренировок, заметки и привязка к сообщению Telegram.
+    "ALTER TABLE workouts ADD COLUMN IF NOT EXISTS kind VARCHAR(16) NOT NULL DEFAULT 'gym'",
+    "ALTER TABLE workouts ADD COLUMN IF NOT EXISTS note VARCHAR(500)",
+    "ALTER TABLE workouts ADD COLUMN IF NOT EXISTS source_chat_id BIGINT",
+    "ALTER TABLE workouts ADD COLUMN IF NOT EXISTS source_message_id BIGINT",
+    "CREATE INDEX IF NOT EXISTS ix_workouts_source_message "
+    "ON workouts (source_chat_id, source_message_id)",
+    # Собственный вес — это 0 кг: ослабляем check-ограничение веса.
+    "ALTER TABLE set_groups DROP CONSTRAINT IF EXISTS ck_set_groups_weight_positive",
+    """
+    DO $$
+    BEGIN
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint WHERE conname = 'ck_set_groups_weight_nonnegative'
+        ) THEN
+            ALTER TABLE set_groups
+                ADD CONSTRAINT ck_set_groups_weight_nonnegative
+                CHECK (weight_kg >= 0);
+        END IF;
+    END
+    $$;
+    """,
 )
 
 

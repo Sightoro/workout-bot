@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import calendar as calendar_module
+from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 
@@ -16,6 +17,7 @@ from app.exercise_resolver import (
     clean_display_name,
     normalize_exercise_key,
 )
+from app.kinds import DEFAULT_KIND, GYM, WORKOUT_KINDS, get_kind_info
 from app.models import CanonicalExercise, Exercise, ExerciseAlias, SetGroup, User, Workout
 from app.parser import ParsedWorkout
 from app.schemas import (
@@ -73,16 +75,27 @@ def serialize_exercise(exercise: Exercise) -> ExerciseOut:
 
 def serialize_workout(workout: Workout) -> WorkoutOut:
     exercises = [serialize_exercise(exercise) for exercise in workout.exercises]
+    kind = normalize_kind(workout.kind)
     return WorkoutOut(
         id=workout.id,
         performed_on=workout.performed_on,
         source=workout.source,
         raw_text=workout.raw_text,
         created_at=workout.created_at,
+        kind=kind,
+        kind_label=get_kind_info(kind).label,
+        note=workout.note,
         exercises=exercises,
         total_sets=sum(exercise.total_sets for exercise in exercises),
         total_volume_kg=_money(sum((exercise.total_volume_kg for exercise in exercises), 0.0)),
     )
+
+
+def normalize_kind(kind: str | None) -> str:
+    """Приводит вид тренировки к известному значению (неизвестное → зал)."""
+
+    value = (kind or "").strip().lower()
+    return value if value in WORKOUT_KINDS else GYM
 
 
 async def upsert_telegram_user(
@@ -200,22 +213,20 @@ async def _ensure_exercise_alias(
     await session.execute(statement)
 
 
-async def save_workout(
+async def _create_workout(
     session: AsyncSession,
     *,
     user: User,
     parsed: ParsedWorkout,
     raw_text: str,
     performed_on: date,
-    source: str = "text",
+    source: str,
+    kind: str | None = None,
+    note: str | None = None,
+    source_chat_id: int | None = None,
+    source_message_id: int | None = None,
 ) -> Workout:
-    """Сохраняет разобранную тренировку, канонизируя названия упражнений.
-
-    «Жым лежа», «жим штанги лёжа» и «Жим лёжа» попадут в одно каноническое
-    упражнение пользователя и в одну строку упражнения внутри тренировки;
-    незнакомое название создаст новое каноническое упражнение. Подробности
-    алгоритма — в `app/exercise_resolver.py`.
-    """
+    """Готовит тренировку к сохранению в текущей транзакции (без commit)."""
 
     library, canonical_by_key = await load_exercise_library(session, user.id)
     resolver = ExerciseNameResolver(library)
@@ -264,11 +275,20 @@ async def save_workout(
                 }
             )
 
+    resolved_kind = normalize_kind(kind or parsed.kind or DEFAULT_KIND)
+    resolved_note = (note if note is not None else parsed.note) or None
+    if resolved_note is not None:
+        resolved_note = resolved_note[:500]
+
     workout = Workout(
         user_id=user.id,
         performed_on=performed_on,
         raw_text=raw_text.strip(),
         source=source,
+        kind=resolved_kind,
+        note=resolved_note,
+        source_chat_id=source_chat_id,
+        source_message_id=source_message_id,
     )
     for exercise_position, item in enumerate(resolved, start=1):
         canonical = item["canonical"]
@@ -291,16 +311,171 @@ async def save_workout(
         workout.exercises.append(exercise)
 
     session.add(workout)
-    await session.commit()
+    await session.flush()
+    return workout
 
-    # Перечитываем одним запросом вместе с упражнениями и блоками подходов:
-    # так объект гарантированно содержит id, created_at и все связи.
+
+async def _load_workouts(
+    session: AsyncSession,
+    workout_ids: list[int],
+) -> list[Workout]:
+    if not workout_ids:
+        return []
     statement = (
         select(Workout)
-        .where(Workout.id == workout.id)
+        .where(Workout.id.in_(workout_ids))
         .options(selectinload(Workout.exercises).selectinload(Exercise.set_groups))
     )
-    return (await session.execute(statement)).scalar_one()
+    loaded = {
+        workout.id: workout
+        for workout in (await session.execute(statement)).scalars().unique()
+    }
+    return [loaded[workout_id] for workout_id in workout_ids if workout_id in loaded]
+
+
+async def save_workout(
+    session: AsyncSession,
+    *,
+    user: User,
+    parsed: ParsedWorkout,
+    raw_text: str,
+    performed_on: date,
+    source: str = "text",
+    kind: str | None = None,
+    note: str | None = None,
+    source_chat_id: int | None = None,
+    source_message_id: int | None = None,
+) -> Workout:
+    """Сохраняет разобранную тренировку, канонизируя названия упражнений.
+
+    «Жым лежа», «жим штанги лёжа» и «Жим лёжа» попадут в одно каноническое
+    упражнение пользователя и в одну строку упражнения внутри тренировки;
+    незнакомое название создаст новое каноническое упражнение. Подробности
+    алгоритма — в `app/exercise_resolver.py`.
+    """
+
+    workout = await _create_workout(
+        session,
+        user=user,
+        parsed=parsed,
+        raw_text=raw_text,
+        performed_on=performed_on,
+        source=source,
+        kind=kind,
+        note=note,
+        source_chat_id=source_chat_id,
+        source_message_id=source_message_id,
+    )
+    workout_id = workout.id
+    await session.commit()
+    return (await _load_workouts(session, [workout_id]))[0]
+
+
+async def find_workouts_by_message(
+    session: AsyncSession,
+    *,
+    chat_id: int | None,
+    message_id: int | None,
+) -> list[Workout]:
+    """Тренировки, сохранённые из конкретного сообщения Telegram."""
+
+    if chat_id is None or message_id is None:
+        return []
+    statement = (
+        select(Workout)
+        .where(
+            Workout.source_chat_id == chat_id,
+            Workout.source_message_id == message_id,
+        )
+        .options(selectinload(Workout.exercises).selectinload(Exercise.set_groups))
+        .order_by(Workout.id)
+    )
+    return list((await session.execute(statement)).scalars().unique())
+
+
+@dataclass
+class MessageSaveResult:
+    saved: list[Workout] = field(default_factory=list)
+    replaced: list[Workout] = field(default_factory=list)
+    duplicate: bool = False
+
+    @property
+    def existing(self) -> list[Workout]:
+        return self.replaced if self.replaced else self.saved
+
+
+async def save_message_workouts(
+    session: AsyncSession,
+    *,
+    user: User,
+    items: list[tuple[ParsedWorkout, date]],
+    raw_text: str,
+    source: str = "text",
+    chat_id: int | None = None,
+    message_id: int | None = None,
+    replace_existing: bool = False,
+) -> MessageSaveResult:
+    """Сохраняет все тренировки из одного сообщения одной транзакцией.
+
+    * Если сообщение уже обрабатывалось (Telegram повторил доставку), при
+      ``replace_existing=False`` возвращается ``duplicate=True`` и старые
+      тренировки — дублей в дневнике не будет.
+    * При редактировании сообщения (``replace_existing=True``) старые
+      тренировки этого сообщения заменяются новыми.
+    """
+
+    existing: list[Workout] = []
+    if chat_id is not None and message_id is not None:
+        existing = await find_workouts_by_message(
+            session, chat_id=chat_id, message_id=message_id
+        )
+    if existing and not replace_existing:
+        # Ничего не меняем: сессия закроется без коммита.
+        return MessageSaveResult(saved=[], replaced=existing, duplicate=True)
+
+    for workout in existing:
+        await session.delete(workout)
+    if existing:
+        await session.flush()
+
+    created_ids: list[int] = []
+    for parsed, performed_on in items:
+        workout = await _create_workout(
+            session,
+            user=user,
+            parsed=parsed,
+            raw_text=raw_text,
+            performed_on=performed_on,
+            source=source,
+            source_chat_id=chat_id,
+            source_message_id=message_id,
+        )
+        created_ids.append(workout.id)
+    await session.commit()
+    saved = await _load_workouts(session, created_ids)
+    return MessageSaveResult(saved=saved, replaced=existing, duplicate=False)
+
+
+async def delete_last_workout(
+    session: AsyncSession,
+    *,
+    user: User,
+) -> Workout | None:
+    """Удаляет последнюю добавленную тренировку пользователя (команда /undo)."""
+
+    statement = (
+        select(Workout)
+        .where(Workout.user_id == user.id)
+        .options(selectinload(Workout.exercises).selectinload(Exercise.set_groups))
+        .order_by(Workout.created_at.desc(), Workout.id.desc())
+        .limit(1)
+    )
+    workout = (await session.execute(statement)).scalars().unique().first()
+    if workout is None:
+        return None
+    await session.delete(workout)
+    await session.commit()
+    return workout
 
 
 async def resolve_web_user(
@@ -382,6 +557,7 @@ async def get_calendar(
             days=[],
             total_workouts=0,
             total_volume_kg=0.0,
+            kind_totals={},
             user=None,
         )
 
@@ -404,6 +580,7 @@ async def get_calendar(
     statement = (
         select(
             Workout.performed_on.label("day"),
+            Workout.kind.label("kind"),
             func.count(Workout.id).label("workouts"),
             func.coalesce(func.sum(workout_volume.c.volume), 0).label("volume"),
         )
@@ -414,14 +591,33 @@ async def get_calendar(
             Workout.performed_on <= date(year, month, days_in_month),
             Workout.performed_on < next_month_start,
         )
-        .group_by(Workout.performed_on)
+        .group_by(Workout.performed_on, Workout.kind)
         .order_by(Workout.performed_on)
     )
     rows = (await session.execute(statement)).all()
 
+    by_day: dict[date, dict] = {}
+    kind_totals: dict[str, int] = {}
+    for row in rows:
+        count = int(row.workouts)
+        kind = normalize_kind(row.kind)
+        day = by_day.setdefault(
+            row.day,
+            {"workouts": 0, "volume": Decimal("0"), "kinds": {}},
+        )
+        day["workouts"] += count
+        day["volume"] += Decimal(str(row.volume))
+        day["kinds"][kind] = day["kinds"].get(kind, 0) + count
+        kind_totals[kind] = kind_totals.get(kind, 0) + count
+
     days = [
-        CalendarDayOut(date=row.day, workouts=int(row.workouts), volume_kg=_money(row.volume))
-        for row in rows
+        CalendarDayOut(
+            date=day_date,
+            workouts=info["workouts"],
+            volume_kg=_money(info["volume"]),
+            kinds=info["kinds"],
+        )
+        for day_date, info in sorted(by_day.items())
     ]
     return CalendarOut(
         year=year,
@@ -429,5 +625,6 @@ async def get_calendar(
         days=days,
         total_workouts=sum(day.workouts for day in days),
         total_volume_kg=_money(sum((day.volume_kg for day in days), 0.0)),
+        kind_totals=kind_totals,
         user=serialize_user(user),
     )

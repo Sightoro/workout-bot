@@ -20,6 +20,39 @@
   ];
   const PAGE_LIMIT = 20;
 
+  // Виды тренировок (заглушка фронтенда): цвет квадратика в календаре и символ.
+  const KIND_META = {
+    gym: { label: "Зал", symbol: "🏋️", color: "#c9f158", order: 0 },
+    volleyball: { label: "Волейбол", symbol: "🏐", color: "#ffb26b", order: 1 },
+    bodyweight: { label: "Свой вес", symbol: "🤸", color: "#8fd3ff", order: 2 },
+  };
+  const KIND_FALLBACK = KIND_META.gym;
+
+  function kindMeta(kind) {
+    return KIND_META[kind] || KIND_FALLBACK;
+  }
+
+  function dayKindList(dayInfo) {
+    const kinds = dayInfo && dayInfo.kinds && typeof dayInfo.kinds === "object"
+      ? Object.keys(dayInfo.kinds)
+      : [];
+    return kinds
+      .filter((kind) => KIND_META[kind])
+      .sort((a, b) => KIND_META[a].order - KIND_META[b].order);
+  }
+
+  function dayBackground(kinds) {
+    if (kinds.length === 0) return KIND_FALLBACK.color;
+    if (kinds.length === 1) return KIND_META[kinds[0]].color;
+    const step = 100 / kinds.length;
+    const stops = kinds.map((kind, index) => {
+      const from = (index * step).toFixed(2);
+      const to = ((index + 1) * step).toFixed(2);
+      return `${KIND_META[kind].color} ${from}% ${to}%`;
+    });
+    return `linear-gradient(135deg, ${stops.join(", ")})`;
+  }
+
   const numberFormat0 = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 0 });
   const numberFormat1 = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 });
   const weightFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
@@ -322,7 +355,12 @@
       if (!isCurrentMonth) classes.push("is-outside");
       if (column >= 5) classes.push("is-weekend");
       if (iso === TODAY_ISO) classes.push("is-today");
-      if (hasWorkout) classes.push("is-training");
+      const kinds = hasWorkout ? dayKindList(dayInfo) : [];
+      if (hasWorkout) {
+        classes.push("is-training");
+        if (kinds.length === 1) classes.push(`kind-${kinds[0]}`);
+        if (kinds.length > 1) classes.push("has-multi-kinds");
+      }
       const isSelected = hasWorkout && state.selectedDate === iso;
       if (isSelected) classes.push("is-selected");
 
@@ -333,12 +371,17 @@
         cell.dataset.date = iso;
         cell.setAttribute("aria-pressed", isSelected ? "true" : "false");
         const count = dayInfo.workouts;
+        const kindNames = kinds.map((kind) => KIND_META[kind].label).join(", ");
         cell.setAttribute(
           "aria-label",
-          `${formatFullDate(iso)} — ${count} ${trainingWord(count)}, тоннаж ${formatVolume(dayInfo.volume_kg)}. `
+          `${formatFullDate(iso)} — ${count} ${trainingWord(count)}, ${kindNames}, `
+            + `тоннаж ${formatVolume(dayInfo.volume_kg)}. `
             + (isSelected ? "Сбросить фильтр по дню" : "Показать тренировки за этот день"),
         );
-        cell.title = `${formatFullDate(iso)} · ${formatVolume(dayInfo.volume_kg)}`;
+        cell.title = `${formatFullDate(iso)} · ${kindNames} · ${formatVolume(dayInfo.volume_kg)}`;
+        // Заглушка: цвет квадратика зависит от вида тренировки (у нескольких
+        // видов в один день — диагональный градиент из их цветов).
+        cell.style.setProperty("--day-bg", dayBackground(kinds));
       } else {
         cell = document.createElement("span");
         if (isCurrentMonth && iso === TODAY_ISO) {
@@ -353,14 +396,18 @@
       cell.appendChild(number);
 
       if (hasWorkout) {
-        const mark = document.createElement("span");
-        mark.className = "day-mark";
-        mark.setAttribute("aria-hidden", "true");
-        if (dayInfo.workouts > 1) {
-          mark.classList.add("has-count");
-          mark.textContent = String(dayInfo.workouts);
-        }
-        cell.appendChild(mark);
+        // Символы видов тренировок (🏋️ / 🏐 / 🤸) — дублируют цвет для
+        // доступности и наглядности; для нескольких видов показываем все.
+        const symbols = document.createElement("span");
+        symbols.className = "day-kinds";
+        symbols.setAttribute("aria-hidden", "true");
+        (kinds.length ? kinds : ["gym"]).forEach((kind) => {
+          const symbol = document.createElement("span");
+          symbol.className = "day-kind-symbol";
+          symbol.textContent = KIND_META[kind].symbol;
+          symbols.appendChild(symbol);
+        });
+        cell.appendChild(symbols);
       }
 
       fragment.appendChild(cell);
@@ -412,13 +459,14 @@
   function createSetChip(group) {
     const chip = document.createElement("span");
     chip.className = "set-chip";
-    const title = `${formatWeight(group.weight_kg)} кг · ${group.sets} ${pluralRu(group.sets, "подход", "подхода", "подходов")} × ${group.reps} ${pluralRu(group.reps, "повторение", "повторения", "повторений")}`;
+    const weightValue = Number(group.weight_kg) || 0;
+    const setsWord = `${group.sets} ${pluralRu(group.sets, "подход", "подхода", "подходов")}`;
+    const repsWord = `${group.reps} ${pluralRu(group.reps, "повторение", "повторения", "повторений")}`;
+    const title = weightValue > 0
+      ? `${formatWeight(group.weight_kg)} кг · ${setsWord} × ${repsWord}`
+      : `Свой вес · ${setsWord} × ${repsWord}`;
     chip.title = title;
     chip.setAttribute("aria-label", title);
-
-    const weight = document.createElement("span");
-    weight.className = "chip-weight";
-    weight.textContent = `${formatWeight(group.weight_kg)} кг`;
 
     const timesOne = document.createElement("span");
     timesOne.className = "chip-x";
@@ -438,6 +486,17 @@
     reps.className = "chip-num";
     reps.textContent = String(group.reps);
 
+    if (weightValue <= 0) {
+      // Упражнение с собственным весом: показываем «подходы × повторы».
+      chip.classList.add("set-chip--bodyweight");
+      chip.append(sets, timesOne, reps);
+      return chip;
+    }
+
+    const weight = document.createElement("span");
+    weight.className = "chip-weight";
+    weight.textContent = `${formatWeight(group.weight_kg)} кг`;
+
     chip.append(weight, timesOne, sets, timesTwo, reps);
     return chip;
   }
@@ -449,18 +508,21 @@
 
     workouts.forEach((workout) => {
       const exercises = Array.isArray(workout.exercises) ? workout.exercises : [];
-      if (exercises.length === 0) return;
+      const isMarker = exercises.length === 0;
+      const rows = isMarker ? [null] : exercises;
+      const meta = kindMeta(workout.kind);
+      const kindLabel = workout.kind_label || meta.label;
 
-      exercises.forEach((exercise, index) => {
+      rows.forEach((exercise, index) => {
         const row = document.createElement("tr");
         row.className = "workout-row";
         if (index === 0) row.classList.add("workout-start");
-        if (index === exercises.length - 1) row.classList.add("workout-end");
+        if (index === rows.length - 1) row.classList.add("workout-end");
 
         if (index === 0) {
           const dateCell = document.createElement("td");
           dateCell.className = "date-cell";
-          dateCell.rowSpan = exercises.length;
+          dateCell.rowSpan = rows.length;
           dateCell.title = formatFullDate(workout.performed_on);
 
           const dateTop = document.createElement("div");
@@ -482,39 +544,79 @@
           caption.append(month, weekday);
           dateTop.append(day, caption);
 
+          const kindBadge = document.createElement("span");
+          kindBadge.className = "date-kind";
+          kindBadge.textContent = `${meta.symbol} ${kindLabel}`;
+          kindBadge.style.background = meta.color;
+
           const total = document.createElement("span");
           total.className = "date-total";
-          total.textContent = formatVolume(workout.total_volume_kg);
+          const hasVolume = Number(workout.total_volume_kg) > 0;
+          total.textContent = hasVolume ? formatVolume(workout.total_volume_kg) : "без тоннажа";
 
-          dateCell.append(dateTop, total);
+          dateCell.append(dateTop, kindBadge, total);
           row.appendChild(dateCell);
         }
 
         const exerciseCell = document.createElement("td");
         exerciseCell.className = "exercise-cell";
-        const exerciseName = document.createElement("div");
-        exerciseName.className = "exercise-name";
-        exerciseName.textContent = exercise.name;
-        exerciseCell.appendChild(exerciseName);
-
         const setsCell = document.createElement("td");
         setsCell.className = "sets-cell";
         const setList = document.createElement("div");
         setList.className = "set-list";
-        (exercise.groups || []).forEach((group) => {
-          setList.appendChild(createSetChip(group));
-        });
-        setsCell.appendChild(setList);
-
         const volumeCell = document.createElement("td");
         volumeCell.className = "volume-cell";
-        const volumeValue = document.createElement("span");
-        volumeValue.className = "volume-value";
-        volumeValue.textContent = formatInt(exercise.total_volume_kg);
-        const volumeUnit = document.createElement("span");
-        volumeUnit.className = "volume-unit";
-        volumeUnit.textContent = "кг";
-        volumeCell.append(volumeValue, volumeUnit);
+
+        if (isMarker) {
+          // Тренировка-отметка: «Волейбол», «Зал», «Свой вес».
+          const markerName = document.createElement("div");
+          markerName.className = "exercise-name";
+          markerName.textContent = `${meta.symbol} ${kindLabel}`;
+          exerciseCell.appendChild(markerName);
+          if (workout.note) {
+            const note = document.createElement("div");
+            note.className = "workout-note";
+            note.textContent = workout.note;
+            exerciseCell.appendChild(note);
+          }
+          const chip = document.createElement("span");
+          chip.className = "set-chip set-chip--marker";
+          chip.textContent = "отмечено";
+          setList.appendChild(chip);
+          setsCell.appendChild(setList);
+          const dash = document.createElement("span");
+          dash.className = "volume-value volume-empty";
+          dash.textContent = "—";
+          volumeCell.appendChild(dash);
+        } else {
+          const exerciseName = document.createElement("div");
+          exerciseName.className = "exercise-name";
+          exerciseName.textContent = exercise.name;
+          exerciseCell.appendChild(exerciseName);
+          if (index === 0 && workout.note) {
+            const note = document.createElement("div");
+            note.className = "workout-note";
+            note.textContent = workout.note;
+            exerciseCell.appendChild(note);
+          }
+
+          (exercise.groups || []).forEach((group) => {
+            setList.appendChild(createSetChip(group));
+          });
+          setsCell.appendChild(setList);
+
+          const volume = Number(exercise.total_volume_kg) || 0;
+          const volumeValue = document.createElement("span");
+          volumeValue.className = volume > 0 ? "volume-value" : "volume-value volume-empty";
+          volumeValue.textContent = volume > 0 ? formatInt(volume) : "—";
+          volumeCell.appendChild(volumeValue);
+          if (volume > 0) {
+            const volumeUnit = document.createElement("span");
+            volumeUnit.className = "volume-unit";
+            volumeUnit.textContent = "кг";
+            volumeCell.appendChild(volumeUnit);
+          }
+        }
 
         row.append(exerciseCell, setsCell, volumeCell);
         fragment.appendChild(row);

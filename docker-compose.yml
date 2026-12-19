@@ -53,14 +53,28 @@ services:
 
   bot:
     build: .
-    # on-failure: при отсутствии/неверном BOT_TOKEN бот завершается с понятным
+    # on-failure: при отсутствии/неверном токене бот завершается с понятным
     # сообщением и не крутится в бесконечном перезапуске; при падениях — перезапускается.
     restart: on-failure
     command: ["python", "-m", "app.bot"]
     environment:
       <<: *app-env
+      # Токен бота НЕ хранится в .env: при первом запуске он вводится скрыто
+      # (docker compose run --rm bot) и сохраняется зашифрованным (AES-256-GCM)
+      # в отдельных томах. BOT_TOKEN ниже — только legacy-источник для миграции:
+      # если он задан, бот проверит токен, зашифрует и сохранит его.
       BOT_TOKEN: ${BOT_TOKEN:-}
       ALLOWED_TELEGRAM_USER_IDS: ${ALLOWED_TELEGRAM_USER_IDS:-}
+      TELEGRAM_API_BASE_URL: ${TELEGRAM_API_BASE_URL:-}
+      # Хранилище кредов: шифртекст и мастер-ключ лежат в разных томах.
+      CREDENTIALS_DIR: /var/lib/podhod/credentials
+      CREDENTIALS_KEY_FILE: /var/lib/podhod/keys/master.key
+      # Для продакшена рекомендуется задать мастер-ключ извне (Docker secrets/
+      # секрет-менеджер), например: CREDENTIALS_MASTER_KEY=$(openssl rand -base64 32)
+      CREDENTIALS_MASTER_KEY: ${CREDENTIALS_MASTER_KEY:-}
+    volumes:
+      - bot_credentials:/var/lib/podhod/credentials
+      - bot_keys:/var/lib/podhod/keys
     depends_on:
       db:
         condition: service_healthy
@@ -69,3 +83,5 @@ services:
 
 volumes:
   pgdata:
+  bot_credentials:
+  bot_keys:

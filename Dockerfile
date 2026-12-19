@@ -8,7 +8,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 RUN groupadd --system app \
-    && useradd --system --gid app --create-home app
+    && useradd --system --gid app --create-home app \
+    && mkdir -p /var/lib/podhod/credentials /var/lib/podhod/keys \
+    && chown -R app:app /var/lib/podhod \
+    && chmod 700 /var/lib/podhod /var/lib/podhod/credentials /var/lib/podhod/keys
 
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt

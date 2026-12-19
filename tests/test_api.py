@@ -120,6 +120,7 @@ async def test_health_and_empty_database() -> None:
             "days": [],
             "total_workouts": 0,
             "total_volume_kg": 0.0,
+            "kind_totals": {},
             "user": None,
         }
 
@@ -184,12 +185,17 @@ async def test_workouts_calendar_filter_pagination() -> None:
         # Календарь: несколько тренировок в один день суммируются.
         calendar = (await client.get("/api/calendar", params={"year": 2026, "month": 12})).json()
         assert calendar["days"] == [
-            {"date": "2026-12-01", "workouts": 2, "volume_kg": 5320.0},
-            {"date": "2026-12-15", "workouts": 1, "volume_kg": 3630.0},
+            {"date": "2026-12-01", "workouts": 2, "volume_kg": 5320.0, "kinds": {"gym": 2}},
+            {"date": "2026-12-15", "workouts": 1, "volume_kg": 3630.0, "kinds": {"gym": 1}},
         ]
         assert calendar["total_workouts"] == 3
         assert calendar["total_volume_kg"] == 8950.0
+        assert calendar["kind_totals"] == {"gym": 3}
         assert calendar["user"]["telegram_user_id"] == 101
+        # Старые тренировки без вида считаются залом (обратная совместимость).
+        assert items[0]["kind"] == "gym"
+        assert items[0]["kind_label"] == "Зал"
+        assert items[0]["note"] is None
 
         november = (await client.get("/api/calendar", params={"year": 2026, "month": 11})).json()
         assert november["days"] == []
@@ -488,3 +494,216 @@ async def test_decimal_weights_are_stored_and_returned() -> None:
         group = payload["items"][0]["exercises"][0]["groups"][0]
         assert group == {"weight_kg": 82.5, "sets": 3, "reps": 5, "volume_kg": 1237.5}
         assert payload["items"][0]["raw_text"] == "Жим лёжа 82,5x5x3"
+
+
+async def test_markers_bodyweight_and_calendar_kinds() -> None:
+    from datetime import date
+
+    from app.message_parser import parse_message
+
+    async def add_from_message(
+        *,
+        telegram_user_id: int,
+        message_text: str,
+        message_day: date,
+        message_id: int,
+        replace: bool = False,
+    ) -> None:
+        from app.services import save_message_workouts
+
+        result = parse_message(message_text, today=message_day)
+        assert not result.is_empty, (message_text, result.errors)
+        async with SessionFactory() as session:
+            user = await upsert_telegram_user(
+                session,
+                telegram_user_id=telegram_user_id,
+                username="tester",
+                first_name="Тест",
+            )
+            await save_message_workouts(
+                session,
+                user=user,
+                items=[(item.parsed, item.performed_on) for item in result.workouts],
+                raw_text=message_text,
+                source="text",
+                chat_id=777,
+                message_id=message_id,
+                replace_existing=replace,
+            )
+
+    await add_from_message(
+        telegram_user_id=808,
+        message_text="Волейбол 2 часа",
+        message_day=date(2026, 12, 1),
+        message_id=1,
+    )
+    await add_from_message(
+        telegram_user_id=808,
+        message_text="Зал: жим лёжа 80x6x3, подтягивания 3x10, отжимания 3x15",
+        message_day=date(2026, 12, 1),
+        message_id=2,
+    )
+    await add_from_message(
+        telegram_user_id=808,
+        message_text="С собственным весом: отжимания 3x15, планка 3x60",
+        message_day=date(2026, 12, 2),
+        message_id=3,
+    )
+    await add_from_message(
+        telegram_user_id=808,
+        message_text="Зал",
+        message_day=date(2026, 12, 3),
+        message_id=4,
+    )
+    # В один день несколько видов тренировок.
+    await add_from_message(
+        telegram_user_id=808,
+        message_text="Вчера волейбол, сегодня зал",
+        message_day=date(2026, 12, 5),
+        message_id=5,
+    )
+
+    async with make_client() as client:
+        payload = (await client.get("/api/workouts", params={"limit": 100})).json()
+        assert payload["total"] == 6
+        items = payload["items"]
+
+        # Свежие сверху: зал 5 декабря, затем волейбол 4 декабря.
+        assert items[0]["performed_on"] == "2026-12-05"
+        assert items[0]["kind"] == "gym"
+        assert items[1]["performed_on"] == "2026-12-04"
+        assert items[1]["kind"] == "volleyball"
+        assert "source_chat_id" not in items[0]  # внутренние поля не отдаём
+
+        by_note = {(item["performed_on"], item["kind"], item["note"]): item for item in items}
+        volleyball = by_note[("2026-12-01", "volleyball", "2 часа")]
+        assert volleyball["kind_label"] == "Волейбол"
+        assert volleyball["exercises"] == []
+        assert volleyball["total_sets"] == 0
+        assert volleyball["total_volume_kg"] == 0.0
+
+        gym_marker = by_note[("2026-12-03", "gym", None)]
+        assert gym_marker["exercises"] == []
+        assert gym_marker["kind_label"] == "Зал"
+
+        mixed = by_note[("2026-12-01", "gym", None)]
+        assert [exercise["name"] for exercise in mixed["exercises"]] == [
+            "Жим лёжа",
+            "Подтягивания",
+            "Отжимания",
+        ]
+        bench = mixed["exercises"][0]
+        assert bench["groups"] == [
+            {"weight_kg": 80.0, "sets": 3, "reps": 6, "volume_kg": 1440.0}
+        ]
+        # Упражнения с собственным весом в зале сохраняются с весом 0 кг.
+        pullups = mixed["exercises"][1]
+        assert pullups["groups"] == [
+            {"weight_kg": 0.0, "sets": 3, "reps": 10, "volume_kg": 0.0}
+        ]
+        assert pullups["total_volume_kg"] == 0.0
+        assert mixed["exercises"][2]["groups"][0]["weight_kg"] == 0.0
+        assert mixed["total_volume_kg"] == 1440.0
+
+        bodyweight = by_note[("2026-12-02", "bodyweight", None)]
+        assert bodyweight["kind_label"] == "Свой вес"
+        assert [(e["name"], e["groups"][0]["weight_kg"], e["groups"][0]["sets"], e["groups"][0]["reps"]) for e in bodyweight["exercises"]] == [
+            ("Отжимания", 0.0, 3, 15),
+            ("Планка", 0.0, 3, 60),
+        ]
+        assert bodyweight["total_volume_kg"] == 0.0
+
+        calendar = (await client.get("/api/calendar", params={"year": 2026, "month": 12})).json()
+        days = {day["date"]: day for day in calendar["days"]}
+        assert days["2026-12-01"]["kinds"] == {"gym": 1, "volleyball": 1}
+        assert days["2026-12-01"]["workouts"] == 2
+        assert days["2026-12-01"]["volume_kg"] == 1440.0
+        assert days["2026-12-02"]["kinds"] == {"bodyweight": 1}
+        assert days["2026-12-03"]["kinds"] == {"gym": 1}
+        assert days["2026-12-04"]["kinds"] == {"volleyball": 1}
+        assert days["2026-12-05"]["kinds"] == {"gym": 1}
+        assert calendar["total_workouts"] == 6
+        assert calendar["kind_totals"] == {"gym": 3, "volleyball": 2, "bodyweight": 1}
+        assert calendar["total_volume_kg"] == 1440.0
+
+
+async def test_save_message_workouts_dedup_replace_and_undo() -> None:
+    from datetime import date
+
+    from app.message_parser import parse_message
+    from app.services import (
+        delete_last_workout,
+        find_workouts_by_message,
+        save_message_workouts,
+    )
+
+    today = date(2026, 12, 10)
+
+    async def save_raw(text: str, *, replace: bool = False, message_id: int = 42):
+        result = parse_message(text, today=today)
+        async with SessionFactory() as session:
+            user = await upsert_telegram_user(
+                session,
+                telegram_user_id=909,
+                username="editor",
+                first_name="Ред",
+            )
+            save_result = await save_message_workouts(
+                session,
+                user=user,
+                items=[(item.parsed, item.performed_on) for item in result.workouts],
+                raw_text=text,
+                source="text",
+                chat_id=555,
+                message_id=message_id,
+                replace_existing=replace,
+            )
+            return save_result
+
+    first = await save_raw("Вчера волейбол, сегодня зал: жим лёжа 80x6x3")
+    assert not first.duplicate
+    assert [(w.kind, str(w.performed_on)) for w in first.saved] == [
+        ("volleyball", "2026-12-09"),
+        ("gym", "2026-12-10"),
+    ]
+
+    # Повторная доставка того же сообщения не создаёт дублей.
+    duplicate = await save_raw("Вчера волейбол, сегодня зал: жим лёжа 80x6x3")
+    assert duplicate.duplicate
+    assert duplicate.saved == []
+    assert [(w.kind, str(w.performed_on)) for w in duplicate.existing] == [
+        ("volleyball", "2026-12-09"),
+        ("gym", "2026-12-10"),
+    ]
+    async with SessionFactory() as session:
+        assert len(await find_workouts_by_message(session, chat_id=555, message_id=42)) == 2
+
+    # Редактирование сообщения заменяет тренировки этого сообщения.
+    replaced = await save_raw("Зал: приседания 100x5x5", replace=True)
+    assert not replaced.duplicate
+    assert len(replaced.replaced) == 2
+    assert [(w.kind, str(w.performed_on)) for w in replaced.saved] == [("gym", "2026-12-10")]
+    assert replaced.saved[0].exercises[0].name == "Приседания"
+    async with make_client() as client:
+        payload = (await client.get("/api/workouts")).json()
+        assert payload["total"] == 1
+        assert payload["items"][0]["exercises"][0]["name"] == "Приседания"
+        assert payload["items"][0]["total_volume_kg"] == 2500.0
+
+    # Удаление последней тренировки.
+    await save_raw("Волейбол 1.5 часа", message_id=43)
+    async with SessionFactory() as session:
+        user = await upsert_telegram_user(
+            session,
+            telegram_user_id=909,
+            username="editor",
+            first_name="Ред",
+        )
+        deleted = await delete_last_workout(session, user=user)
+        assert deleted is not None
+        assert deleted.kind == "volleyball"
+        assert deleted.note == "1.5 часа"
+        again = await delete_last_workout(session, user=user)
+        assert again is not None and again.kind == "gym"
+        nothing = await delete_last_workout(session, user=user)
+        assert nothing is None

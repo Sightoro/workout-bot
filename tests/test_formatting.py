@@ -97,3 +97,111 @@ def test_format_saved_workout_accepts_canonicalized_workout_out() -> None:
     text = format_saved_workout(workout, date(2026, 12, 16))
     assert "Жим лёжа\n  • 80 кг × 2 подх. × 6 повт.\n  • 85,5 кг × 2 подх. × 5 повт." in text
     assert "Итого: 1 упражнение · 4 подхода · 1 815 кг" in text
+
+
+def test_format_group_brief_bodyweight() -> None:
+    assert format_group_brief(0, 3, 10) == "3 подх. × 10 повт. (свой вес)"
+    assert format_group_brief("0.00", 4, 8) == "4 подх. × 8 повт. (свой вес)"
+
+
+def test_format_volleyball_marker() -> None:
+    from app.message_parser import parse_message
+
+    parsed = parse_message("Волейбол 2 часа", today=date(2026, 12, 19)).workouts[0].parsed
+    text = format_saved_workout(parsed, date(2026, 12, 19), web_url="http://localhost:8000")
+    assert text.startswith("✅ Волейбол отмечен на 19.12.2026")
+    assert "🏐 Волейбол" in text
+    assert "💬 2 часа" in text
+    assert "🌐 Дневник: http://localhost:8000" in text
+    assert "Итого" not in text
+
+
+def test_format_gym_and_bodyweight_markers() -> None:
+    from app.message_parser import parse_message
+
+    gym = parse_message("Зал, спина", today=date(2026, 12, 19)).workouts[0].parsed
+    text = format_saved_workout(gym, date(2026, 12, 19))
+    assert text.startswith("✅ Тренировка в зале отмечена на 19.12.2026")
+    assert "🏋️ Зал" in text
+    assert "💬 спина" in text
+
+    bw = parse_message("С собственным весом", today=date(2026, 12, 19)).workouts[0].parsed
+    text = format_saved_workout(bw, date(2026, 12, 19))
+    assert text.startswith("✅ Тренировка с собственным весом отмечена на 19.12.2026")
+    assert "🤸 Свой вес" in text
+
+
+def test_format_bodyweight_workout_with_exercises() -> None:
+    from app.message_parser import parse_message
+
+    parsed = (
+        parse_message("С собственным весом: подтягивания 3x10, отжимания 3x15", today=date(2026, 12, 19))
+        .workouts[0]
+        .parsed
+    )
+    text = format_saved_workout(parsed, date(2026, 12, 19))
+    assert "✅ Тренировка сохранена на 19.12.2026" in text
+    assert "🤸 С собственным весом" in text
+    assert "Подтягивания\n  • 3 подх. × 10 повт. (свой вес)" in text
+    assert "Отжимания\n  • 3 подх. × 15 повт. (свой вес)" in text
+    assert "Итого: 2 упражнения · 6 подходов · свой вес" in text
+    assert "0 кг" not in text
+
+
+def test_format_mixed_workout_counts_kg_only_for_weighted() -> None:
+    from app.message_parser import parse_message
+
+    parsed = (
+        parse_message("Зал: жим лёжа 80x6x3, подтягивания 3x10", today=date(2026, 12, 19))
+        .workouts[0]
+        .parsed
+    )
+    text = format_saved_workout(parsed, date(2026, 12, 19))
+    assert "🏋️ Зал" in text
+    assert "Жим лёжа\n  • 80 кг × 3 подх. × 6 повт." in text
+    assert "Подтягивания\n  • 3 подх. × 10 повт. (свой вес)" in text
+    assert "Итого: 2 упражнения · 6 подходов · 1 440 кг" in text
+
+
+def test_format_header_override_for_updates() -> None:
+    parsed = parse_workout("Приседания 100x5")
+    text = format_saved_workout(
+        parsed,
+        date(2026, 12, 19),
+        header="✏️ Тренировка обновлена",
+    )
+    assert text.startswith("✏️ Тренировка обновлена\n")
+
+
+def test_format_unknown_message_and_undo() -> None:
+    from app.formatting import format_undo_result, format_unknown_message
+
+    text = format_unknown_message(["Не понял фрагмент «абракадабра»"])
+    assert "абракадабра" in text
+    assert "Волейбол" in text
+    assert "С собственным весом" in text
+    assert "/help" in text
+    assert format_unknown_message().startswith("🤔")
+
+    undo = format_undo_result("volleyball", date(2026, 12, 19), has_exercises=False, note="2 часа")
+    assert "Волейбол" in undo
+    assert "2 часа" in undo
+    assert "19.12.2026" in undo
+    undo_gym = format_undo_result("gym", date(2026, 12, 19), has_exercises=True, note=None)
+    assert "Зал" in undo_gym
+
+
+def test_help_text_mentions_kinds_and_commands() -> None:
+    text = build_help_text()
+    for needle in (
+        "Волейбол",
+        "С собственным весом",
+        "Зал",
+        "подтягивания 3x10",
+        "/volleyball",
+        "/gym",
+        "/bodyweight",
+        "/undo",
+        "исправьте его в Telegram",
+    ):
+        assert needle in text, needle

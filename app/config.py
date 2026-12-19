@@ -16,8 +16,22 @@ class Settings(BaseSettings):
     )
 
     # Telegram
+    # BOT_TOKEN не обязателен: токен вводится при первом запуске и хранится
+    # в зашифрованном виде. Переменная поддерживается как legacy-источник для
+    # разовой миграции (будет проверена, зашифрована и сохранена).
     bot_token: str = ""
     allowed_telegram_user_ids: str = ""
+    # Необязательный свой Bot API сервер (например, для локальных тестов).
+    telegram_api_base_url: str = ""
+
+    # Зашифрованное хранилище кредов.
+    #   CREDENTIALS_DIR       — каталог файлов секретов (по умолчанию XDG data)
+    #   CREDENTIALS_KEY_FILE  — файл мастер-ключа 0600 (по умолчанию XDG config)
+    #   CREDENTIALS_MASTER_KEY — мастер-ключ (base64/hex) вместо файла; лучший
+    #                            вариант для продакшена (Docker secrets/Vault)
+    credentials_dir: str = ""
+    credentials_key_file: str = ""
+    credentials_master_key: str = ""
 
     # PostgreSQL. Если DATABASE_URL не задан, строка подключения собирается из
     # POSTGRES_* (удобно для docker compose).

@@ -28,6 +28,14 @@ import re
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
+from app.kinds import (
+    BODYWEIGHT,
+    DEFAULT_KIND,
+    GYM,
+    is_bodyweight_exercise,
+    is_soft_bodyweight_exercise,
+)
+
 __all__ = [
     "ParsedSetGroup",
     "ParsedExercise",
@@ -82,6 +90,11 @@ class ParsedWorkout:
     exercises: list[ParsedExercise]
     normalized_text: str
     warnings: list[str] = field(default_factory=list)
+    # Вид тренировки: gym / volleyball / bodyweight. Для обычных записей с
+    # весом — gym (обратная совместимость).
+    kind: str = DEFAULT_KIND
+    # Короткая заметка для тренировок-отметок («2 часа», «играли 3 партии»).
+    note: str | None = None
 
     @property
     def total_volume_kg(self) -> Decimal:
@@ -218,7 +231,11 @@ _INT = r"\d+"
 # Маркеры единиц измерения. Пробел перед ними необязателен: «80кг», «80 кг».
 _KG_WORD = r"(?:кг|kg|килограмм(?:а|ов)?|кило)\.?(?![а-яёa-z])"
 _SETS_WORD = r"(?:подход(?:а|ов|ы)?|подх\.?|сет(?:а|ов|ы)?|sets?)(?![а-яёa-z])"
-_REPS_WORD = r"(?:повтор(?:ов|а|ы|ение|ения|ений|енья|еньев)?|повт\.?|раз(?:а)?|reps?)(?![а-яёa-z])"
+# Время тоже считаем «повторениями» для планки и т.п.: «Планка 3x60 сек».
+_REPS_WORD = (
+    r"(?:повтор(?:ов|а|ы|ение|ения|ений|енья|еньев)?|повт\.?|раз(?:а)?"
+    r"|сек\.?|секунд(?:а|ы)?|мин\.?|минут(?:а|ы)?|reps?)(?![а-яёa-z])"
+)
 
 _M_KG = rf"(?: ?{_KG_WORD})"
 _M_KG_OPT = rf"(?: ?{_KG_WORD})?"
@@ -237,7 +254,9 @@ _PREP_OPT = r"(?: ?(?:на|по) )?"
 _PUNCT_OPT = r"(?: ?[,;:=-])?"
 _LEAD_OPT = rf"{_PUNCT_OPT}{_PREP_OPT} ?"
 # Разделитель «вес — следующий номер»: пробел, знак препинания или предлог.
-_SEP = r"(?:(?: ?(?:на|по) )|(?: ?[,;:=-] ?)| )"
+# Запятая/точка как разделитель требуют пробела после себя, иначе «82,5x5»
+# разбиралось бы как «82, 5x5» (вес 82, 5 подходов) вместо 82,5 кг × 5.
+_SEP = r"(?:(?: ?(?:на|по) )|(?: ?[;:=-] ?)|(?: ?[,.] )| )"
 # Знак умножения / разделитель «x», «х», «*», «×», «·» (пробелы вокруг
 # необязательны) и компактная косая черта «80/6/3» (только без пробелов,
 # чтобы «80x6x3 / 90x4x3» можно было разделять косой чертой между блоками).
@@ -259,6 +278,7 @@ class _SpecPattern:
     name: str
     regex: re.Pattern[str]
     priority: int
+    weightless: bool = False
 
 
 def _compile(name: str, template: str, priority: int = 0) -> _SpecPattern:
@@ -266,6 +286,15 @@ def _compile(name: str, template: str, priority: int = 0) -> _SpecPattern:
         name=name,
         regex=re.compile(_START + template + _END, re.IGNORECASE),
         priority=priority,
+    )
+
+
+def _compile_weightless(name: str, template: str, priority: int = 0) -> _SpecPattern:
+    return _SpecPattern(
+        name=name,
+        regex=re.compile(_START + template + _END, re.IGNORECASE),
+        priority=priority,
+        weightless=True,
     )
 
 
@@ -385,6 +414,49 @@ _SPEC_PATTERNS: list[_SpecPattern] = [
     ),
 ]
 
+# --- Блоки без веса: «3x10», «3 подхода по 10», «10 повторений 3 подхода» --
+# В таких блоках первое число — подходы, второе — повторения; вес считается
+# собственным (0 кг). Для обычных силовых упражнений запись «3x10» без «кг»
+# по-прежнему означает 3 кг × 10 повторений (см. выбор трактовки ниже).
+_WEIGHTLESS_PATTERNS: list[_SpecPattern] = [
+    # 3x10 / 3 х 10 / 3*10 / 3×10 / 3/10 / 3x10 повторений
+    _compile_weightless(
+        "weightless_sets_x_reps",
+        rf"(?P<s>{_INT}){_X}(?P<r>{_INT}){_M_REPS_OPT}{_NO_MORE_X_NUM}",
+        15,
+    ),
+    # 3 подхода по 10 / 3 подхода, 10 повторений
+    _compile_weightless(
+        "weightless_sets_labeled_reps",
+        rf"(?P<s>{_INT}){_M_SETS}{_LEAD_OPT}(?P<r>{_INT}){_M_REPS_OPT}",
+        45,
+    ),
+    # 3 подхода × 10 / 3 подхода x 10 повторений
+    _compile_weightless(
+        "weightless_sets_labeled_x_reps",
+        rf"(?P<s>{_INT}){_M_SETS}{_X}(?P<r>{_INT}){_M_REPS_OPT}",
+        46,
+    ),
+    # 3 по 10 / 3 на 10
+    _compile_weightless(
+        "weightless_sets_prep_reps",
+        rf"(?P<s>{_INT}){_PREP}(?P<r>{_INT}){_M_REPS_OPT}",
+        40,
+    ),
+    # 10 повторений 3 подхода / 10 раз 3 подхода
+    _compile_weightless(
+        "weightless_reps_labeled_sets",
+        rf"(?P<r>{_INT}){_M_REPS}{_LEAD_OPT}(?P<s>{_INT}){_M_SETS}",
+        41,
+    ),
+    # 10 повторений / 10 раз (один подход)
+    _compile_weightless(
+        "weightless_reps_labeled_single",
+        rf"(?P<r>{_INT}){_M_REPS}",
+        25,
+    ),
+]
+
 
 # ---------------------------------------------------------------------------
 # Разбор совпадений и склейка упражнений
@@ -399,6 +471,7 @@ _CONNECTORS = {
     "подходов", "подходы", "подх", "сет", "сета", "сетов", "повтор", "повтора",
     "повторов", "повторы", "повторение", "повторения", "повторений", "повт",
     "раз", "раза", "сетов", "сет",
+    "сек", "секунда", "секунды", "секунд", "мин", "минута", "минуты", "минут",
 }
 
 _LEADING_FILLERS = [
@@ -422,16 +495,27 @@ class _MatchedSpec:
 
 
 @dataclass
-class _Candidate:
+class _RawCandidate:
     start: int
     end: int
     priority: int
     raw: str
-    valid: bool
-    weight: Decimal | None = None
-    sets: int = 0
-    reps: int = 0
     is_blocker: bool = False
+    weighted: tuple[Decimal, int, int] | None = None
+    weighted_priority: int = -1
+    weightless: tuple[int, int] | None = None
+    weightless_priority: int = -1
+    weightless_attempted: bool = False
+    has_invalid: bool = False
+
+
+@dataclass
+class _Block:
+    start: int
+    end: int
+    raw: str
+    weighted: tuple[Decimal, int, int] | None = None
+    weightless: tuple[int, int] | None = None
 
 
 # Цепочка из трёх и более чисел через x: «80x6x3x2». Нужна, чтобы обрывки
@@ -440,6 +524,8 @@ _X_CHAIN_RE = re.compile(
     r"(?<![\d.,])\d+(?:[.,]\d+)?(?:" + _M_KG_OPT + _X + r"\d+){2,}",
     re.IGNORECASE,
 )
+
+_KG_IN_RAW_RE = re.compile(_KG_WORD, re.IGNORECASE)
 
 
 def _to_decimal(raw: str) -> Decimal | None:
@@ -452,58 +538,128 @@ def _to_decimal(raw: str) -> Decimal | None:
         return None
 
 
-def _make_candidate(pattern: _SpecPattern, match: re.Match[str]) -> _Candidate:
-    raw = match.group(0)
-    weight = _to_decimal(match.group("w"))
-    sets = int(match.group("s")) if "s" in pattern.regex.groupindex else 1
-    reps = int(match.group("r"))
-    # Разумные границы защищают от опечаток и случайных чисел в тексте.
-    valid = (
-        weight is not None
-        and 1 <= sets <= 100
-        and 1 <= reps <= 1000
-        and weight <= Decimal("2000")
-    )
-    return _Candidate(
-        start=match.start(),
-        end=match.end(),
-        priority=pattern.priority,
-        raw=raw.strip(),
-        valid=valid,
-        weight=weight,
-        sets=sets,
-        reps=reps,
-    )
+def _find_blocks(text: str, mode: str = "gym") -> tuple[list[_Block], list[str]]:
+    """Находит все блоки подходов (со весом и без) и выбирает непересекающиеся."""
 
+    merged: dict[tuple[int, int], _RawCandidate] = {}
 
-def _find_specs(text: str) -> tuple[list[_MatchedSpec], list[str]]:
-    candidates: list[_Candidate] = []
+    def add_candidate(
+        *,
+        start: int,
+        end: int,
+        priority: int,
+        raw: str,
+        weighted: tuple[Decimal, int, int] | None = None,
+        weightless: tuple[int, int] | None = None,
+        has_invalid: bool = False,
+    ) -> None:
+        key = (start, end)
+        existing = merged.get(key)
+        if existing is None:
+            merged[key] = _RawCandidate(
+                start=start,
+                end=end,
+                priority=priority,
+                raw=raw,
+                weighted=weighted,
+                weighted_priority=priority if weighted is not None else -1,
+                weightless=weightless,
+                weightless_priority=priority if weightless is not None else -1,
+                weightless_attempted=weightless is not None,
+                has_invalid=has_invalid,
+            )
+            return
+        # На один и тот же span может претендовать несколько шаблонов
+        # (например, «80x6 по 3» — это вес×повторы + подходы, а не
+        # подходы×повторы + вес). Для каждой трактовки побеждает шаблон
+        # с большим приоритетом.
+        if weighted is not None and (
+            existing.weighted is None or priority > existing.weighted_priority
+        ):
+            existing.weighted = weighted
+            existing.weighted_priority = priority
+        if weightless is not None and (
+            existing.weightless is None or priority > existing.weightless_priority
+        ):
+            existing.weightless = weightless
+            existing.weightless_priority = priority
+        if weightless is not None or (weighted is None and has_invalid):
+            existing.weightless_attempted = True
+        existing.priority = max(existing.priority, priority)
+        if existing.weighted is not None or existing.weightless is not None:
+            # Если хотя бы одна трактовка корректна, блок не считается ошибкой.
+            existing.has_invalid = False
+        elif has_invalid:
+            existing.has_invalid = True
 
     for pattern in _SPEC_PATTERNS:
         for match in pattern.regex.finditer(text):
-            candidates.append(_make_candidate(pattern, match))
+            weight = _to_decimal(match.group("w"))
+            sets = int(match.group("s")) if "s" in pattern.regex.groupindex else 1
+            reps = int(match.group("r"))
+            valid = (
+                weight is not None
+                and 1 <= sets <= 100
+                and 1 <= reps <= 1000
+                and weight <= Decimal("2000")
+            )
+            add_candidate(
+                start=match.start(),
+                end=match.end(),
+                priority=pattern.priority,
+                raw=match.group(0).strip(),
+                weighted=(weight, sets, reps) if valid and weight is not None else None,
+                has_invalid=not valid,
+            )
 
+    for pattern in _WEIGHTLESS_PATTERNS:
+        for match in pattern.regex.finditer(text):
+            sets = int(match.group("s")) if "s" in pattern.regex.groupindex else 1
+            reps = int(match.group("r"))
+            valid = 1 <= sets <= 100 and 1 <= reps <= 1000
+            add_candidate(
+                start=match.start(),
+                end=match.end(),
+                priority=pattern.priority,
+                raw=match.group(0).strip(),
+                weightless=(sets, reps) if valid else None,
+                has_invalid=not valid,
+            )
+
+    if mode == BODYWEIGHT:
+        # В тренировке с собственным весом запись «A x B» без «кг» — это
+        # подходы×повторы. Если A или B вне допустимых границ (например,
+        # «101x10»), это некорректный блок, а не 101 кг на 10 повторений.
+        for candidate in merged.values():
+            if (
+                candidate.weightless_attempted
+                and candidate.weightless is None
+                and candidate.weighted is not None
+                and not _KG_IN_RAW_RE.search(candidate.raw)
+            ):
+                candidate.weighted = None
+                candidate.weighted_priority = -1
+                candidate.has_invalid = True
+
+    candidates: list[_RawCandidate] = list(merged.values())
     # Цепочки через x с лишними числами считаем «занятыми»: корректный блок
     # ровно с таким же span (например, 80x6x3) выигрывает за счёт приоритета.
     for match in _X_CHAIN_RE.finditer(text):
         candidates.append(
-            _Candidate(
+            _RawCandidate(
                 start=match.start(),
                 end=match.end(),
                 priority=-1,
                 raw=match.group(0).strip(),
-                valid=False,
                 is_blocker=True,
             )
         )
 
     # Сначала более ранние совпадения; при одинаковом начале — более длинные
-    # (и затем более приоритетные). Вложенные совпадения отбрасываются, поэтому
-    # «80x6» внутри «80x6x3» или «6x101» внутри некорректного «80x6x101» не
-    # превращаются в отдельные подходы.
+    # (и затем более приоритетные). Вложенные совпадения отбрасываются.
     candidates.sort(key=lambda c: (c.start, -(c.end - c.start), -c.priority))
 
-    selected: list[_MatchedSpec] = []
+    selected: list[_Block] = []
     warnings: list[str] = []
     seen_warnings: set[str] = set()
     last_end = -1
@@ -512,24 +668,84 @@ def _find_specs(text: str) -> tuple[list[_MatchedSpec], list[str]]:
         if candidate.start < last_end:
             continue
         last_end = candidate.end
-        if candidate.valid and candidate.weight is not None:
+        if candidate.is_blocker:
+            continue
+        if candidate.weighted is not None or candidate.weightless is not None:
             selected.append(
-                _MatchedSpec(
+                _Block(
                     start=candidate.start,
                     end=candidate.end,
-                    weight=candidate.weight,
-                    sets=candidate.sets,
-                    reps=candidate.reps,
                     raw=candidate.raw,
+                    weighted=candidate.weighted,
+                    weightless=candidate.weightless,
                 )
             )
-        elif not candidate.is_blocker:
+        elif candidate.has_invalid:
             warning = f"Пропущен некорректный блок: «{candidate.raw}»"
             if warning not in seen_warnings:
                 warnings.append(warning)
                 seen_warnings.add(warning)
 
     return selected, warnings
+
+
+def _choose_spec(block: _Block, name: str, mode: str) -> _MatchedSpec:
+    """Выбирает трактовку неоднозначного блока («3x10»): вес или подходы×повторы."""
+
+    weighted = block.weighted
+    weightless = block.weightless
+    if weighted is not None and weightless is not None:
+        choose_weightless = False
+        if mode == "bodyweight":
+            # В режиме «свой вес» двусмысленная запись — это подходы×повторы,
+            # кроме совсем уж «силовых» чисел вроде «50 на 10».
+            choose_weightless = not (weightless[0] > 25 and weighted[0] >= 25)
+        else:  # gym / auto
+            if not _KG_IN_RAW_RE.search(block.raw):
+                if is_bodyweight_exercise(name):
+                    choose_weightless = True
+                elif (
+                    is_soft_bodyweight_exercise(name)
+                    and weightless[0] <= 12
+                    and weighted[0] <= 12
+                ):
+                    # «Приседания 3x20» без «кг» — это 3 подхода по 20, а не 3 кг.
+                    choose_weightless = True
+        if choose_weightless:
+            return _MatchedSpec(
+                start=block.start,
+                end=block.end,
+                weight=Decimal("0.00"),
+                sets=weightless[0],
+                reps=weightless[1],
+                raw=block.raw,
+            )
+        return _MatchedSpec(
+            start=block.start,
+            end=block.end,
+            weight=weighted[0],
+            sets=weighted[1],
+            reps=weighted[2],
+            raw=block.raw,
+        )
+    if weighted is not None:
+        return _MatchedSpec(
+            start=block.start,
+            end=block.end,
+            weight=weighted[0],
+            sets=weighted[1],
+            reps=weighted[2],
+            raw=block.raw,
+        )
+    assert weightless is not None
+    return _MatchedSpec(
+        start=block.start,
+        end=block.end,
+        weight=Decimal("0.00"),
+        sets=weightless[0],
+        reps=weightless[1],
+        raw=block.raw,
+    )
 
 
 def _tokens(text: str) -> list[str]:
@@ -593,20 +809,35 @@ def _name_key(name: str) -> str:
     return name.lower().replace("ё", "е").strip()
 
 
-def parse_workout(text: str) -> ParsedWorkout:
+_PARSE_MODES = ("gym", "bodyweight", "auto")
+
+
+def parse_workout(text: str, *, mode: str = "gym") -> ParsedWorkout:
     """Разбирает текст тренировки.
+
+    ``mode``:
+      * ``gym`` — обычная запись с весом (по умолчанию, обратная совместимость);
+        упражнения с собственным весом (отжимания, подтягивания, планка…)
+        в неоднозначной записи «3x10» трактуются как подходы×повторы;
+      * ``bodyweight`` — тренировка с собственным весом: двусмысленные блоки
+        «3x10» и «3 по 10» — это подходы×повторы, вес 0 кг;
+      * ``auto`` — как ``gym``, но вид тренировки определяется по итогу:
+        все упражнения без веса → ``bodyweight``, иначе ``gym``.
 
     Raises:
         WorkoutParseError: если текст пустой, в нём нет названия упражнения
             или не найдено ни одного корректного блока «вес-подходы-повторы».
     """
 
+    if mode not in _PARSE_MODES:
+        raise ValueError(f"Неизвестный режим разбора: {mode!r}")
+
     normalized = normalize_text(text or "")
     if not normalized:
         raise WorkoutParseError("Сообщение пустое. Пришлите текст тренировки.")
 
-    specs, warnings = _find_specs(normalized)
-    if not specs:
+    blocks, warnings = _find_blocks(normalized, mode)
+    if not blocks:
         if warnings:
             raise WorkoutParseError(
                 f"Не удалось найти корректные подходы с весом и повторениями. {warnings[0]}. "
@@ -617,11 +848,11 @@ def parse_workout(text: str) -> ParsedWorkout:
             "Например: «Жим лёжа 80 на 3 по 8» или «Приседания 100x5x5»."
         )
 
-    first_spec = specs[0]
-    first_name = _clean_name(normalized[: first_spec.start])
+    first_block = blocks[0]
+    first_name = _clean_name(normalized[: first_block.start])
     if not first_name:
         raise WorkoutParseError(
-            f"Перед блоками не указано название упражнения (первый блок: «{first_spec.raw.strip()}»). "
+            f"Перед блоками не указано название упражнения (первый блок: «{first_block.raw.strip()}»). "
             "Например: «Жим лёжа 80x6x3»."
         )
 
@@ -638,26 +869,45 @@ def parse_workout(text: str) -> ParsedWorkout:
             exercises.append(ParsedExercise(name=name, groups=[group]))
 
     current_name = first_name
-    add_group(current_name, first_spec)
+    add_group(current_name, _choose_spec(first_block, current_name, mode))
 
-    for previous, spec in zip(specs, specs[1:]):
-        gap = normalized[previous.end:spec.start]
+    for previous, block in zip(blocks, blocks[1:]):
+        gap = normalized[previous.end:block.start]
         if _is_connector_only(gap):
+            spec = _choose_spec(block, current_name, mode)
             add_group(current_name, spec)
             continue
         new_name = _clean_name(gap)
         if not new_name:
+            spec = _choose_spec(block, current_name, mode)
             add_group(current_name, spec)
             continue
         current_name = new_name
-        add_group(current_name, spec)
+        add_group(current_name, _choose_spec(block, current_name, mode))
 
-    trailing = normalized[specs[-1].end:]
+    trailing = normalized[blocks[-1].end:]
     if not _is_connector_only(trailing) and _clean_name(trailing):
         warnings.append(f"Текст после последнего упражнения не распознан: «{_clean_name(trailing)}»")
+
+    if mode == BODYWEIGHT:
+        kind = BODYWEIGHT
+    elif mode == "auto":
+        all_weightless = all(
+            group.weight_kg == 0 for exercise in exercises for group in exercise.groups
+        )
+        kind = BODYWEIGHT if all_weightless else GYM
+    else:
+        kind = GYM
 
     return ParsedWorkout(
         exercises=exercises,
         normalized_text=normalized,
         warnings=warnings,
+        kind=kind,
     )
+
+
+def parse_bodyweight_workout(text: str) -> ParsedWorkout:
+    """Разбирает тренировку с собственным весом (подходы×повторы, вес 0)."""
+
+    return parse_workout(text, mode=BODYWEIGHT)

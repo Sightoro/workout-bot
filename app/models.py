@@ -9,6 +9,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
@@ -100,6 +101,9 @@ class ExerciseAlias(Base):
 
 class Workout(Base):
     __tablename__ = "workouts"
+    __table_args__ = (
+        Index("ix_workouts_source_message", "source_chat_id", "source_message_id"),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(
@@ -108,6 +112,16 @@ class Workout(Base):
     performed_on: Mapped[date] = mapped_column(Date, nullable=False, index=True)
     raw_text: Mapped[str] = mapped_column(Text, nullable=False)
     source: Mapped[str] = mapped_column(String(16), nullable=False, default="text")
+    # Вид тренировки: gym / volleyball / bodyweight.
+    kind: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="gym", server_default="gym"
+    )
+    # Короткая заметка для отметок («2 часа», «спина») или пояснение.
+    note: Mapped[str | None] = mapped_column(String(500))
+    # Откуда пришло сообщение — для защиты от дублей при повторной доставке
+    # Telegram и для редактирования тренировки при исправлении сообщения.
+    source_chat_id: Mapped[int | None] = mapped_column(BigInteger)
+    source_message_id: Mapped[int | None] = mapped_column(BigInteger)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -162,7 +176,8 @@ class SetGroup(Base):
 
     __tablename__ = "set_groups"
     __table_args__ = (
-        CheckConstraint("weight_kg > 0", name="ck_set_groups_weight_positive"),
+        # 0 кг — упражнение с собственным весом (подтягивания, отжимания и т.п.).
+        CheckConstraint("weight_kg >= 0", name="ck_set_groups_weight_nonnegative"),
         CheckConstraint("sets >= 1 AND sets <= 100", name="ck_set_groups_sets_range"),
         CheckConstraint("reps >= 1 AND reps <= 1000", name="ck_set_groups_reps_range"),
     )

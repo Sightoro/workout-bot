@@ -55,6 +55,9 @@
   --line-strong: #d8d3c4;
   --lime: #c9f158;
   --lime-soft: #e4f8a6;
+  --kind-gym: #c9f158;
+  --kind-volleyball: #ffb26b;
+  --kind-bodyweight: #8fd3ff;
   --hero: #151713;
   --coral: #e1623c;
   --radius-xl: 34px;
@@ -592,16 +595,39 @@ span.calendar-day {
 
 .calendar-day.is-training {
   color: var(--ink);
-  background: var(--lime);
+  background: var(--day-bg, var(--lime));
   font-weight: 800;
   box-shadow: 0 8px 18px -11px rgba(125, 161, 24, 0.75);
   transition: transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1), box-shadow 0.18s ease, background 0.18s ease, color 0.18s ease;
 }
 
 .calendar-day.is-training:hover {
-  background: #d3f76b;
+  background: var(--day-bg, #d3f76b);
+  filter: brightness(0.97) saturate(1.05);
   transform: translateY(-2px);
   box-shadow: 0 12px 22px -11px rgba(125, 161, 24, 0.85);
+}
+
+/* Заглушка: цвет квадратика — вид тренировки, символы — внизу клетки. */
+.calendar-day.is-training .day-number {
+  transform: translateY(-5px);
+}
+
+.day-kinds {
+  position: absolute;
+  bottom: 3px;
+  left: 50%;
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  line-height: 1;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.day-kind-symbol {
+  font-size: 9px;
+  line-height: 1;
 }
 
 .calendar-day.is-training:active {
@@ -627,10 +653,6 @@ span.calendar-day {
 .calendar-day.is-selected:hover {
   background: var(--ink-soft);
   color: #fff;
-}
-
-.calendar-day.is-training .day-number {
-  transform: translateY(-3px);
 }
 
 .day-number {
@@ -706,6 +728,18 @@ span.calendar-day {
 
 .legend-swatch--training {
   background: var(--lime);
+}
+
+.legend-swatch--gym {
+  background: var(--kind-gym);
+}
+
+.legend-swatch--volleyball {
+  background: var(--kind-volleyball);
+}
+
+.legend-swatch--bodyweight {
+  background: var(--kind-bodyweight);
 }
 
 .legend-swatch--today {
@@ -916,9 +950,26 @@ span.calendar-day {
   line-height: 1;
 }
 
+.date-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  margin-top: 8px;
+  padding: 3px 7px;
+  border-radius: 7px;
+  color: var(--ink);
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .date-total {
   display: inline-block;
-  margin-top: 9px;
+  margin-top: 6px;
   padding: 4px 7px;
   border-radius: 7px;
   color: var(--muted);
@@ -968,6 +1019,32 @@ span.calendar-day {
 .set-chip:hover {
   background: #eeeadd;
   border-color: #dfd9c9;
+}
+
+.set-chip--bodyweight {
+  border-color: #d3e7f8;
+  color: #34556f;
+  background: #eef7ff;
+}
+
+.set-chip--marker {
+  border-style: dashed;
+  color: var(--muted);
+  background: transparent;
+}
+
+.workout-note {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.volume-empty {
+  color: var(--muted-2);
+  font-weight: 600;
 }
 
 .chip-weight {
