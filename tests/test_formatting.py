@@ -205,3 +205,11 @@ def test_help_text_mentions_kinds_and_commands() -> None:
         "исправьте его в Telegram",
     ):
         assert needle in text, needle
+
+
+def test_help_text_mentions_backdating() -> None:
+    text = build_help_text()
+    assert "задним числом" in text
+    assert "3 дня назад" in text
+    assert "2025-12-15" in text
+    assert "будущие даты не принимаются" in text

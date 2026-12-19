@@ -567,9 +567,44 @@ def test_bot_full_scenario_over_long_polling(stack: Stack) -> None:
     assert voice_workouts[0]["kind"] == "volleyball"
     assert voice_workouts[0]["note"] == "2 часа"
 
+    # 12. Заполнение задним числом.
+    reply = stack.ask("12.03.2025 зал: приседания 120x5x5")
+    assert "12.03.2025" in reply
+    assert "120 кг × 5 подх. × 5 повт." in reply
+    backdated = [
+        item
+        for item in stack.api("/api/workouts", limit=100)["items"]
+        if item["performed_on"] == "2025-03-12"
+    ]
+    assert len(backdated) == 1
+    assert backdated[0]["kind"] == "gym"
+    assert backdated[0]["exercises"][0]["name"] == "Приседания"
+    assert backdated[0]["exercises"][0]["groups"][0]["weight_kg"] == 120.0
+
+    total_before = stack.api("/api/workouts", limit=100)["total"]
+    reply = stack.ask("завтра волейбол")
+    assert "в будущем" in reply
+    assert stack.api("/api/workouts", limit=100)["total"] == total_before
+
+    reply = stack.ask("3 дня назад волейбол 2 часа")
+    assert "Волейбол отмечен" in reply
+    assert "2 часа" in reply
+    reply = stack.ask("/gym 1-го декабря 2025 жим лёжа 75x5x3")
+    assert "01.12.2025" in reply
+    assert "Жим лёжа" in reply
+    december_2025 = [
+        item
+        for item in stack.api("/api/workouts", limit=100)["items"]
+        if item["performed_on"] == "2025-12-01"
+    ]
+    assert len(december_2025) == 1 and december_2025[0]["kind"] == "gym"
+
     # Календарь и журнал консистентны по количеству.
     final_workouts = stack.api("/api/workouts", limit=100)
-    assert final_workouts["total"] >= 8
+    assert final_workouts["total"] >= 11
+    backdated_calendar = stack.api("/api/calendar", year=2025, month=3)
+    assert [day["date"] for day in backdated_calendar["days"]] == ["2025-03-12"]
+    assert backdated_calendar["kind_totals"] == {"gym": 1}
 
 
 def test_token_cli_and_restart_do_not_ask_token_again(fake_telegram, tmp_path) -> None:

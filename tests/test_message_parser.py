@@ -386,3 +386,128 @@ def test_plank_time_units_are_understood() -> None:
     assert summarize("Планка 3 подхода по 60 секунд")[0]["exercises"] == [
         ("Планка", [("0.00", 3, 60)])
     ]
+
+
+# ---------------------------------------------------------------------------
+# Заполнение задним числом
+# ---------------------------------------------------------------------------
+
+
+def test_backdated_explicit_date_formats() -> None:
+    assert summarize("12.03.2025 зал: жим лёжа 80x6x3") == [
+        {
+            "date": "2025-03-12",
+            "kind": "gym",
+            "note": None,
+            "exercises": [("Жим лёжа", [("80.00", 3, 6)])],
+        }
+    ]
+    assert summarize("12.03.25 волейбол")[0]["date"] == "2025-03-12"
+    assert summarize("12/03/2025 волейбол")[0]["date"] == "2025-03-12"
+    assert summarize("12 марта 2025 волейбол")[0]["date"] == "2025-03-12"
+    assert summarize("12 марта волейбол")[0]["date"] == "2026-03-12"
+    assert summarize("1-го декабря зал")[0]["date"] == "2026-12-01"
+    assert summarize("1-го декабря 2025 зал")[0]["date"] == "2025-12-01"
+    assert summarize("1 декабря зал")[0]["date"] == "2026-12-01"
+    assert summarize("2025-12-15 волейбол")[0]["date"] == "2025-12-15"
+    assert summarize("1 августа 2025 зал")[0]["date"] == "2025-08-01"
+    assert summarize("1 август 2025 зал")[0]["date"] == "2025-08-01"
+    assert summarize("1 марта 2025 волейбол")[0]["date"] == "2025-03-01"
+    assert summarize("12 дек 2025 волейбол")[0]["date"] == "2025-12-12"
+    assert summarize("Зал за 13.12.2025") == [
+        {"date": "2025-12-13", "kind": "gym", "note": None, "exercises": []}
+    ]
+
+
+def test_relative_days_ago_backdating() -> None:
+    assert summarize("3 дня назад волейбол") == [
+        {"date": "2026-12-16", "kind": "volleyball", "note": None, "exercises": []}
+    ]
+    assert summarize("3 дня тому назад волейбол 2 часа")[0]["date"] == "2026-12-16"
+    assert summarize("3 дня тому назад волейбол 2 часа")[0]["note"] == "2 часа"
+    assert summarize("неделю назад зал: приседания 100x5x5") == [
+        {
+            "date": "2026-12-12",
+            "kind": "gym",
+            "note": None,
+            "exercises": [("Приседания", [("100.00", 5, 5)])],
+        }
+    ]
+    assert summarize("2 недели назад отжимания 3x15") == [
+        {
+            "date": "2026-12-05",
+            "kind": "bodyweight",
+            "note": None,
+            "exercises": [("Отжимания", [("0.00", 3, 15)])],
+        }
+    ]
+    assert summarize("пару недель назад волейбол")[0]["date"] == "2026-12-05"
+    assert summarize("месяц назад волейбол")[0]["date"] == "2026-11-19"
+    assert summarize("два месяца назад зал")[0]["date"] == "2026-10-19"
+    assert summarize("год назад волейбол")[0]["date"] == "2025-12-19"
+    assert summarize("5 лет назад зал")[0]["date"] == "2021-12-19"
+    assert summarize("день назад волейбол")[0]["date"] == "2026-12-18"
+    # Некорректные/нулевые значения не превращаются в дату.
+    odd = summarize("0 дней назад волейбол")
+    assert odd[0]["date"] == "2026-12-19"
+    assert odd[0]["note"] == "0 дней назад"
+
+
+def test_months_and_years_ago_clamp_day() -> None:
+    end_of_march = date(2026, 3, 31)
+    assert summarize("месяц назад волейбол", today=end_of_march)[0]["date"] == "2026-02-28"
+    leap_day = date(2024, 2, 29)
+    assert summarize("год назад зал", today=leap_day)[0]["date"] == "2023-02-28"
+    assert summarize("12 месяцев назад волейбол", today=leap_day)[0]["date"] == "2023-02-28"
+
+
+def test_several_backdated_workouts_in_one_message() -> None:
+    result = summarize("12.03.2025 волейбол, 3 дня назад зал, вчера отжимания 3x15")
+    assert [(item["date"], item["kind"]) for item in result] == [
+        ("2025-03-12", "volleyball"),
+        ("2026-12-16", "gym"),
+        ("2026-12-18", "bodyweight"),
+    ]
+    assert result[2]["exercises"] == [("Отжимания", [("0.00", 3, 15)])]
+
+
+def test_future_dates_are_rejected_with_explanation() -> None:
+    for text, label in (
+        ("завтра волейбол", "завтра"),
+        ("послезавтра зал", "послезавтра"),
+        ("01.01.2027 волейбол", "01.01.2027"),
+        ("Волейбол 01.01.2027", "01.01.2027"),
+        ("1 января 2027 зал", "1 января 2027"),
+        ("2027-01-01 волейбол", "2027-01-01"),
+    ):
+        result = parse_message(text, today=TODAY)
+        assert result.is_empty, text
+        assert len(result.errors) == 1, (text, result.errors)
+        assert label in result.errors[0], (text, result.errors[0])
+        assert "в будущем" in result.errors[0], (text, result.errors[0])
+
+    # Корректные прошедшие тренировки из того же сообщения сохраняются.
+    partial = parse_message("Вчера волейбол, 01.01.2027 зал", today=TODAY)
+    assert [(item.performed_on.isoformat(), item.parsed.kind) for item in partial.workouts] == [
+        ("2026-12-18", "volleyball")
+    ]
+    assert partial.errors and "01.01.2027" in partial.errors[0]
+
+    two_backdated = parse_message("Вчера волейбол, 2025-12-15 зал: жим 80x6x3", today=TODAY)
+    assert [(item.performed_on.isoformat(), item.parsed.kind) for item in two_backdated.workouts] == [
+        ("2026-12-18", "volleyball"),
+        ("2025-12-15", "gym"),
+    ]
+    assert two_backdated.errors == []
+
+
+def test_find_date_mentions_backdated_formats() -> None:
+    def values(text: str, today: date = TODAY):
+        return [m.value.isoformat() for m in find_date_mentions(text, today=today)]
+
+    assert values("3 дня назад волейбол") == ["2026-12-16"]
+    assert values("неделю назад зал") == ["2026-12-12"]
+    assert values("2025-12-15 волейбол") == ["2025-12-15"]
+    assert values("1-го декабря зал") == ["2026-12-01"]
+    assert values("завтра волейбол") == []
+    assert values("01.01.2027 волейбол") == []

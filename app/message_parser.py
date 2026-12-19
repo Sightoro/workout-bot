@@ -7,13 +7,16 @@
 * обычные записи с упражнениями, в том числе смешанные
   («Зал: жим лёжа 80x6x3, подтягивания 3x10»);
 * несколько тренировок в одном сообщении: «Вчера волейбол, сегодня зал»;
-* даты: «сегодня», «вчера», «позавчера», «15.12», «15 декабря 2026».
+* даты (в том числе задним числом): «сегодня», «вчера», «позавчера»,
+  «3 дня назад», «неделю назад», «15.12», «15.12.2025», «2025-12-15»,
+  «15 декабря 2025», «1-го декабря». Будущие даты отклоняются с пояснением.
 
 Модуль детерминированный и не обращается к сети/БД — его легко тестировать.
 """
 
 from __future__ import annotations
 
+import calendar as calendar_module
 import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -76,23 +79,30 @@ _MONTH_BY_KEY = {
 }
 
 _RELATIVE_DATE_RE = re.compile(
-    r"(?<![\w])(?P<word>сегодня|вчера|позавчера)(?![\w])",
+    r"(?<![\w])(?P<word>сегодня|вчера|позавчера|завтра|послезавтра)(?![\w])",
     re.IGNORECASE,
 )
 
+# 15.12, 15/12, 15.12.2025, 15.12.25
 _NUMERIC_DATE_RE = re.compile(
     r"(?<![\w.,])(?P<day>\d{1,2})[./](?P<month>\d{1,2})(?:[./](?P<year>\d{2,4}))?"
     r"(?![\w.,])(?![xх*×·])"
 )
 
+# 2025-12-15
+_ISO_DATE_RE = re.compile(
+    r"(?<![\w-])(?P<year>(?:19|20|21)\d{2})-(?P<month>\d{1,2})-(?P<day>\d{1,2})(?![\w-])"
+)
+
 _WORD_MONTHS = (
-    r"январ[ья]|янв\.?|феврал[ья]|февр?\.?|марта|мар\.?|апрел[ья]|апр\.?|"
-    r"мая|май|июн[ья]?|июл[ья]?|августа|авг\.?|сентябр[ья]|сент?\.?|"
+    r"январ[ья]|янв\.?|феврал[ья]|февр?\.?|март[а]?|мар\.?|апрел[ья]|апр\.?|"
+    r"мая|май|июн[ья]?|июл[ья]?|август[а]?|авг\.?|сентябр[ья]|сент?\.?|"
     r"октябр[ья]|окт\.?|ноябр[ья]|нояб?\.?|декабр[ья]|дек\.?"
 )
 
+# 15 декабря 2025, 1-го декабря, 5 мая
 _WORD_DATE_RE = re.compile(
-    rf"(?<![\w.,])(?P<day>\d{{1,2}})\s+(?P<month>{_WORD_MONTHS})"
+    rf"(?<![\w.,])(?P<day>\d{{1,2}})(?:-(?:го|е|ое))?\s+(?P<month>{_WORD_MONTHS})"
     rf"(?:\s+(?P<year>\d{{4}})(?:\s*г\.?)?)?(?![\w])",
     re.IGNORECASE,
 )
@@ -103,6 +113,57 @@ _DURATION_AFTER_NUMBER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# «3 дня назад», «неделю назад», «два месяца тому назад» — заполнение задним числом.
+_REL_NUMBER_WORDS = {
+    "один": 1, "одну": 1, "одна": 1, "два": 2, "две": 2, "пару": 2,
+    "три": 3, "четыре": 4, "пять": 5, "шесть": 6, "семь": 7, "восемь": 8,
+    "девять": 9, "десять": 10, "одиннадцать": 11, "двенадцать": 12,
+    "двадцать": 20, "тридцать": 30,
+}
+_REL_NUM = r"(?:\d{1,4}|" + "|".join(
+    sorted((re.escape(word) for word in _REL_NUMBER_WORDS), key=len, reverse=True)
+) + r")"
+
+_RELATIVE_OFFSET_PATTERNS: tuple[tuple[re.Pattern[str], str, int | None], ...] = (
+    (
+        re.compile(
+            rf"(?<![\w])(?P<num>{_REL_NUM})\s+(?:день|дня|дней)\s+(?:тому\s+)?назад(?![\w])",
+            re.IGNORECASE,
+        ),
+        "days",
+        None,
+    ),
+    (
+        re.compile(
+            rf"(?<![\w])(?P<num>{_REL_NUM})\s+(?:неделю|недели|недель)\s+(?:тому\s+)?назад(?![\w])",
+            re.IGNORECASE,
+        ),
+        "weeks",
+        None,
+    ),
+    (
+        re.compile(
+            rf"(?<![\w])(?P<num>{_REL_NUM})\s+(?:месяц|месяца|месяцев)\s+(?:тому\s+)?назад(?![\w])",
+            re.IGNORECASE,
+        ),
+        "months",
+        None,
+    ),
+    (
+        re.compile(
+            rf"(?<![\w])(?P<num>{_REL_NUM})\s+(?:год|года|лет)\s+(?:тому\s+)?назад(?![\w])",
+            re.IGNORECASE,
+        ),
+        "years",
+        None,
+    ),
+    # Варианты без числа: «день назад», «неделю назад», «месяц назад», «год назад».
+    (re.compile(r"(?<![\w])день\s+(?:тому\s+)?назад(?![\w])", re.IGNORECASE), "days", 1),
+    (re.compile(r"(?<![\w])неделю\s+(?:тому\s+)?назад(?![\w])", re.IGNORECASE), "weeks", 1),
+    (re.compile(r"(?<![\w])месяц\s+(?:тому\s+)?назад(?![\w])", re.IGNORECASE), "months", 1),
+    (re.compile(r"(?<![\w])год\s+(?:тому\s+)?назад(?![\w])", re.IGNORECASE), "years", 1),
+)
+
 
 @dataclass(frozen=True)
 class DateMention:
@@ -111,15 +172,27 @@ class DateMention:
     value: date
 
 
-def _resolve_date(
+def _shift_months(day: date, months: int) -> date:
+    """Сдвигает дату на N календарных месяцев назад (день обрезается по месяцу)."""
+
+    total = day.year * 12 + (day.month - 1) - months
+    year, month_index = divmod(total, 12)
+    month = month_index + 1
+    last_day = calendar_module.monthrange(year, month)[1]
+    return date(year, month, min(day.day, last_day))
+
+
+def _resolve_date_full(
     day: int,
     month: int,
     year: int | None,
     *,
     today: date,
-) -> date | None:
+) -> tuple[date | None, bool]:
+    """Возвращает (дата, is_future). Для некорректной даты — (None, False)."""
+
     if not 1 <= month <= 12 or day < 1 or day > 31:
-        return None
+        return None, False
     explicit_year = year is not None
     if year is None:
         candidate_year = today.year
@@ -127,76 +200,162 @@ def _resolve_date(
         if year < 100:
             year += 2000
         if not 2000 <= year <= 2100:
-            return None
+            return None, False
         candidate_year = year
     try:
         result = date(candidate_year, month, day)
     except ValueError:
-        return None
+        return None, False
     if result > today:
         if explicit_year:
-            return None
+            # Явно указанная будущая дата — не принимаем как тренировку.
+            return result, True
         # «15 декабря» в январе — это прошлый год.
         try:
             result = date(candidate_year - 1, month, day)
         except ValueError:
-            return None
+            return None, False
         if result > today:
+            return None, False
+    return result, False
+
+
+def _parse_relative_amount(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    value = raw.lower().strip()
+    if value.isdigit():
+        return int(value)
+    return _REL_NUMBER_WORDS.get(value)
+
+
+def _relative_offset_date(today: date, unit: str, amount: int) -> date | None:
+    if unit == "days":
+        if not 1 <= amount <= 3660:
             return None
-    return result
+        return today - timedelta(days=amount)
+    if unit == "weeks":
+        if not 1 <= amount <= 520:
+            return None
+        return today - timedelta(weeks=amount)
+    if unit == "months":
+        if not 1 <= amount <= 240:
+            return None
+        return _shift_months(today, amount)
+    if unit == "years":
+        if not 1 <= amount <= 50:
+            return None
+        return _shift_months(today, amount * 12)
+    return None
 
 
-def find_date_mentions(text: str, *, today: date) -> list[DateMention]:
-    """Находит в тексте даты тренировки («вчера», «15.12», «15 декабря»)."""
+def _parse_word_month(raw_month: str) -> int:
+    value = raw_month.lower().strip(".")
+    key = value[:3] if value[:3] in _MONTH_BY_KEY else value[:4]
+    month = _MONTH_BY_KEY.get(key, 0)
+    if value == "мая":
+        month = 5
+    return month
+
+
+def _collect_date_mentions(
+    text: str,
+    *,
+    today: date,
+) -> tuple[list[DateMention], list[DateMention]]:
+    """Возвращает (прошедшие/сегодняшние даты, будущие даты)."""
 
     if not text:
-        return []
-    candidates: list[DateMention] = []
+        return [], []
+    candidates: list[tuple[DateMention, bool]] = []
 
     for match in _RELATIVE_DATE_RE.finditer(text):
         word = match.group("word").lower()
         if word == "сегодня":
-            value = today
+            value, is_future = today, False
         elif word == "вчера":
-            value = today - timedelta(days=1)
-        else:
-            value = today - timedelta(days=2)
-        candidates.append(DateMention(start=match.start(), end=match.end(), value=value))
+            value, is_future = today - timedelta(days=1), False
+        elif word == "позавчера":
+            value, is_future = today - timedelta(days=2), False
+        elif word == "завтра":
+            value, is_future = today + timedelta(days=1), True
+        else:  # послезавтра
+            value, is_future = today + timedelta(days=2), True
+        candidates.append(
+            (DateMention(start=match.start(), end=match.end(), value=value), is_future)
+        )
+
+    for match in _ISO_DATE_RE.finditer(text):
+        value, is_future = _resolve_date_full(
+            int(match.group("day")),
+            int(match.group("month")),
+            int(match.group("year")),
+            today=today,
+        )
+        if value is not None:
+            candidates.append(
+                (DateMention(start=match.start(), end=match.end(), value=value), is_future)
+            )
 
     for regex in (_NUMERIC_DATE_RE, _WORD_DATE_RE):
         for match in regex.finditer(text):
             raw_month = match.group("month").lower().strip(".")
             if raw_month.isdigit():
                 month = int(raw_month)
-            elif regex is _WORD_DATE_RE:
-                key = raw_month[:3] if raw_month[:3] in _MONTH_BY_KEY else raw_month[:4]
-                month = _MONTH_BY_KEY.get(key, 0)
-                if raw_month == "мая":
-                    month = 5
-            else:  # pragma: no cover - защита от рассинхронизации
-                continue
+            else:
+                month = _parse_word_month(raw_month)
             raw_year = match.group("year")
             if raw_year is None and _DURATION_AFTER_NUMBER_RE.match(text[match.end():]):
+                # «1.5 часа» — это длительность, а не 1 мая.
                 continue
             year = int(raw_year) if raw_year else None
-            value = _resolve_date(
+            value, is_future = _resolve_date_full(
                 int(match.group("day")),
                 month,
                 year,
                 today=today,
             )
             if value is not None:
-                candidates.append(DateMention(start=match.start(), end=match.end(), value=value))
+                candidates.append(
+                    (DateMention(start=match.start(), end=match.end(), value=value), is_future)
+                )
 
-    candidates.sort(key=lambda item: (item.start, -(item.end - item.start)))
-    selected: list[DateMention] = []
+    for regex, unit, default_amount in _RELATIVE_OFFSET_PATTERNS:
+        for match in regex.finditer(text):
+            groups = match.groupdict()
+            amount = _parse_relative_amount(groups.get("num")) if groups.get("num") else default_amount
+            if amount is None:
+                continue
+            value = _relative_offset_date(today, unit, amount)
+            if value is None or value > today:
+                continue
+            candidates.append(
+                (DateMention(start=match.start(), end=match.end(), value=value), False)
+            )
+
+    candidates.sort(key=lambda item: (item[0].start, -(item[0].end - item[0].start)))
+    valid: list[DateMention] = []
+    future: list[DateMention] = []
     last_end = -1
-    for mention in candidates:
+    for mention, is_future in candidates:
         if mention.start < last_end:
             continue
-        selected.append(mention)
         last_end = mention.end
-    return selected
+        (future if is_future else valid).append(mention)
+    valid.sort(key=lambda item: item.start)
+    future.sort(key=lambda item: item.start)
+    return valid, future
+
+
+def find_date_mentions(text: str, *, today: date) -> list[DateMention]:
+    """Находит в тексте даты тренировки («вчера», «3 дня назад», «15.12.2025»).
+
+    Возвращает только даты не позже ``today``; будущие даты обрабатываются
+    отдельно в ``parse_message`` (с понятной ошибкой).
+    """
+
+    valid, _future = _collect_date_mentions(text, today=today)
+    return valid
 
 
 # ---------------------------------------------------------------------------
@@ -462,6 +621,11 @@ class _Chunk:
     kind: str | None
     date: date
     parts: list[str] = field(default_factory=list)
+    # Тренировка относится к будущей дате — не сохраняем, показываем ошибку.
+    blocked: bool = False
+    # Дата была явно указана в сообщении (нужно, чтобы отличить
+    # «Зал, вчера жим 80x6» от «3 дня назад зал, вчера отжимания 3x15»).
+    has_explicit_date: bool = False
 
 
 def _is_leading_date(text: str, start: int) -> bool:
@@ -490,12 +654,15 @@ def _build_chunks(
     date_mentions: list[DateMention],
     *,
     today: date,
+    future_date_mentions: list[DateMention] | None = None,
 ) -> list[_Chunk]:
     events: list[tuple[int, int, str, object]] = []
     for mention in kind_mentions:
         events.append((mention.start, 0, "kind", mention))
     for mention in date_mentions:
         events.append((mention.start, 1, "date", mention))
+    for mention in future_date_mentions or []:
+        events.append((mention.start, 2, "future", mention))
     events.sort(key=lambda item: (item[0], item[1]))
 
     chunks: list[_Chunk] = []
@@ -549,6 +716,23 @@ def _build_chunks(
                 current.parts.append(between)
                 chunks.append(current)
                 new_chunk(mention.kind)
+        elif event_type == "future":
+            # Будущая дата: помечаем фрагмент как заблокированный, ошибку
+            # пользователю покажем в parse_message.
+            is_leading = _is_leading_date(text, start)
+            if current is None:
+                current = new_chunk(None)
+                current.parts.append(between)
+            elif is_leading and (
+                current.kind is not None
+                or _has_meaningful_text(current.parts + [between])
+            ):
+                current.parts.append(between)
+                chunks.append(current)
+                current = new_chunk(None)
+            else:
+                current.parts.append(between)
+            current.blocked = True
         else:
             mention_d = payload
             assert isinstance(mention_d, DateMention)
@@ -566,7 +750,13 @@ def _build_chunks(
                 tail_after = text[mention_d.end:next_start]
                 if next_type is None:
                     if current is not None and current.kind is not None:
-                        is_leading = False
+                        # Если у текущей тренировки уже есть своя дата, а после
+                        # новой даты идут упражнения — это следующая тренировка
+                        # («3 дня назад зал, вчера отжимания 3x15»). Иначе дата
+                        # относится к текущей («Зал, вчера жим 80x6», «Волейбол, вчера»).
+                        is_leading = bool(
+                            current.has_explicit_date and _looks_like_exercises([tail_after])
+                        )
                     else:
                         is_leading = _has_meaningful_text([tail_after]) or _looks_like_exercises(
                             [tail_after]
@@ -587,12 +777,14 @@ def _build_chunks(
                     new_chunk(None)
                 assert current is not None
                 current.date = current_date
+                current.has_explicit_date = True
             else:
                 if current is None:
                     new_chunk(None)
                     assert current is not None
                 current.parts.append(between)
                 current.date = mention_d.value
+                current.has_explicit_date = True
                 current_date = mention_d.value
 
         pos = payload.end  # type: ignore[union-attr]
@@ -639,6 +831,8 @@ def _marker_workout(kind: str, note: str | None) -> ParsedWorkout:
 
 
 def _process_chunk(chunk: _Chunk, result: MessageParseResult) -> None:
+    if chunk.blocked:
+        return
     if chunk.kind is None:
         exercise_text = _clean_exercise_text(chunk.parts)
         if not exercise_text:
@@ -718,8 +912,20 @@ def parse_message(text: str, *, today: date | None = None) -> MessageParseResult
 
     resolved_today = today or date.today()
     kind_mentions = find_kind_mentions(raw)
-    date_mentions = find_date_mentions(raw, today=resolved_today)
-    chunks = _build_chunks(raw, kind_mentions, date_mentions, today=resolved_today)
+    date_mentions, future_mentions = _collect_date_mentions(raw, today=resolved_today)
+    for mention in future_mentions:
+        label = raw[mention.start:mention.end]
+        result.errors.append(
+            f"Дата «{label}» в будущем ({mention.value.strftime('%d.%m.%Y')}) — "
+            "тренировку можно записать только на сегодня или прошедшую дату."
+        )
+    chunks = _build_chunks(
+        raw,
+        kind_mentions,
+        date_mentions,
+        today=resolved_today,
+        future_date_mentions=future_mentions,
+    )
     for chunk in chunks:
         _process_chunk(chunk, result)
     return result
